@@ -1,8 +1,9 @@
 /* ohlcv.c: parallel OHLCV bar synthesis over flat/parent-axis trade files (aura_ohlcv, aura_ohlcv_free).
    Decodes only (ts, price[, qty]) plus any predictor dependencies and optional `where` filter columns, skips
    blocks outside [start, end] or excluded by Format 1.2 key_stats, folds contiguous block ranges per worker
-   thread on Aura's persistent pool using a register-resident zero-division hot loop, and scatters the stitched
-   bars into columnar output arrays in parallel.
+   thread on Aura's persistent pool using a register-resident zero-division hot loop into compact paged SoA
+   (falling back to a seeded O(1) open-addressed hash table + O(B log B) heapsort on out-of-order streams),
+   and emits the stitched bars into columnar output arrays in parallel with bit-exact Markstein FMA scaling.
    May call: everything before it (decode_block_isa, run_pool_job, window_open, filter_open, filter_rows).
    docs/SPEC.md: none (read-side aggregation over Format 1.0+ files). Included by the unity file csrc/aura.c. */
 
@@ -58,6 +59,59 @@ static inline int64_t ohlcv_bucket_fast(int64_t t, int64_t base_ts, int64_t tf, 
         }
     }
     return ohlcv_floor_bucket(t, tf);
+}
+
+/* ---- Bit-exact int64 ticks / 10^scale -> double (Markstein 3-op FMA for |t| <= 2^51, division above) ---- */
+#if defined(AURA_ARM64)
+static const double OHLCV_INV_P10D[19] = {
+    1.0 / 1e0,  1.0 / 1e1,  1.0 / 1e2,  1.0 / 1e3,  1.0 / 1e4,
+    1.0 / 1e5,  1.0 / 1e6,  1.0 / 1e7,  1.0 / 1e8,  1.0 / 1e9,
+    1.0 / 1e10, 1.0 / 1e11, 1.0 / 1e12, 1.0 / 1e13, 1.0 / 1e14,
+    1.0 / 1e15, 1.0 / 1e16, 1.0 / 1e17, 1.0 / 1e18
+};
+#endif
+
+static void ohlcv_ticks_to_f64(const int64_t *restrict src, int64_t n, uint8_t scale, double *restrict dst) {
+    if (n <= 0) return;
+#if defined(AURA_X86)
+    emit_f64_strip(src, n, scale, dst, 0, 0);
+    return;
+#else
+    if (scale == 0) {
+        for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
+        return;
+    }
+#if defined(AURA_ARM64)
+    if (scale <= 18 && isa() == ISA_NEON) {
+        const double p10 = P10D[scale];
+        const double inv = OHLCV_INV_P10D[scale];
+        const float64x2_t vp10 = vdupq_n_f64(p10);
+        const float64x2_t vinv = vdupq_n_f64(inv);
+        const uint64_t bias = UINT64_C(1) << 51;
+        const uint64_t ulim = UINT64_C(2) << 51;
+        int64_t i = 0;
+        for (; i + 2 <= n; i += 2) {
+            uint64_t u0 = (uint64_t)src[i] + bias;
+            uint64_t u1 = (uint64_t)src[i + 1] + bias;
+            if (__builtin_expect((u0 <= ulim) & (u1 <= ulim), 1)) {
+                int64x2_t vx = vld1q_s64(src + i);
+                float64x2_t vd = vcvtq_f64_s64(vx);
+                float64x2_t q0 = vmulq_f64(vd, vinv);
+                float64x2_t rem = vfmsq_f64(vd, q0, vp10);
+                float64x2_t q = vfmaq_f64(q0, rem, vinv);
+                vst1q_f64(dst + i, q);
+            } else {
+                dst[i]     = (double)src[i] / p10;
+                dst[i + 1] = (double)src[i + 1] / p10;
+            }
+        }
+        for (; i < n; i++) dst[i] = (double)src[i] / p10;
+        return;
+    }
+#endif
+    const double p10 = P10D[scale <= 22 ? scale : 0];
+    for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i] / p10;
+#endif
 }
 
 /* ---- Duration string parser ("100ms", "1s", "5s", "1m", "7m", "4h", "1d", "1w") ------------------------- */
@@ -174,12 +228,7 @@ static int ohlcv_classify_numeric(const AuraColumn *c, const char *role, int *ki
 
 static void ohlcv_widen_to_f64(const int64_t *src, double *dst, int64_t n, int kind, uint8_t scale) {
     if (kind == OCOL_I64) {
-        if (scale == 0) {
-            for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
-        } else {
-            double p10 = P10D[scale <= 18 ? scale : 0];
-            for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i] / p10;
-        }
+        ohlcv_ticks_to_f64(src, n, scale <= 18 ? scale : 0, dst);
     } else if (kind == OCOL_U64) {
         for (int64_t i = 0; i < n; i++) dst[i] = (double)(uint64_t)src[i];
     } else if (kind == OCOL_F32_BITS) {
@@ -201,7 +250,26 @@ static int ohlcv_find_col(const AuraSchema *s, const char *name, uint32_t *out) 
     return terr(AURA_ERR_NOT_FOUND, "ohlcv: column '%s' not found", name);
 }
 
-/* ---- Internal bar representations (track open/close timestamps + row indices for exact OOO merging) ------ */
+/* ---- Validity bitmap helper (AURA_OUT_BITMAP_NULLS: 1 = valid, 0 = null, trailing unused bits 1) -------- */
+static inline int ohlcv_bitmap_has_null(const uint8_t *bm, int64_t n) {
+    const int64_t nb = (n + 7) >> 3;
+    int64_t i = 0;
+    for (; i + 8 <= nb; i += 8) {
+        uint64_t w;
+        memcpy(&w, bm + i, 8);
+        if (w != ~UINT64_C(0)) return 1;
+    }
+    for (; i < nb; i++) {
+        if (bm[i] != 0xFFu) return 1;
+    }
+    return 0;
+}
+
+static inline int ohlcv_bitmap_is_null(const uint8_t *bm, int64_t i) {
+    return ((bm[i >> 3] >> (i & 7)) & 1u) == 0;
+}
+
+/* ---- Internal bar representations (full AoS for OOO/overlapping chunks; compact paged SoA for monotonic) - */
 typedef struct {
     int64_t ts;
     int64_t open_ts, open_row;
@@ -219,6 +287,27 @@ typedef struct {
     double  volume;
     int64_t count;
 } OhlcvBarF;
+
+typedef struct {
+    int64_t open_ts, open_row;
+    int64_t close_ts, close_row;
+} OhlcvEdgeMeta;
+
+/* Compact monotonic SoA page: 7 contiguous arrays of `cap` 8-byte elements (56 B/bar, zero realloc copies).
+   For int64 mode, `vol_hi` is NULL unless a bar's i128 volume overflows int64_t (0 B overhead in the common case). */
+typedef struct {
+    void    *slab;
+    int64_t *vol_hi;
+    size_t   len;
+    size_t   cap;
+} OhlcvPage;
+
+static inline i128 ohlcv_i128_join(int64_t lo, int64_t hi) {
+    return (i128)(((u128)(uint64_t)hi << 64) | (u128)(uint64_t)lo);
+}
+
+static inline int64_t ohlcv_i128_lo(i128 v) { return (int64_t)(uint64_t)(u128)v; }
+static inline int64_t ohlcv_i128_hi(i128 v) { return (int64_t)(uint64_t)((u128)v >> 64); }
 
 static inline int key_before(int64_t t1, int64_t r1, int64_t t2, int64_t r2) {
     return t1 < t2 || (t1 == t2 && r1 < r2);
@@ -262,28 +351,117 @@ static inline void merge_bar_f(OhlcvBarF *dst, const OhlcvBarF *src) {
     dst->count  += src->count;
 }
 
-
-static int cmp_bar_i_ts(const void *a, const void *b) {
-    int64_t x = ((const OhlcvBarI *)a)->ts, y = ((const OhlcvBarI *)b)->ts;
-    return (x > y) - (x < y);
+/* Guaranteed worst-case O(n log n) in-place heapsort by (ts, open_row) (immune to adversarial qsort inputs) */
+static inline int bar_i_less(const OhlcvBarI *a, const OhlcvBarI *b) {
+    return a->ts < b->ts || (a->ts == b->ts && a->open_row < b->open_row);
 }
 
-static int cmp_bar_f_ts(const void *a, const void *b) {
-    int64_t x = ((const OhlcvBarF *)a)->ts, y = ((const OhlcvBarF *)b)->ts;
-    return (x > y) - (x < y);
+static void ohlcv_heapsort_i(OhlcvBarI *a, size_t n) {
+    if (n < 2) return;
+    for (size_t start = n / 2; start > 0;) {
+        start--;
+        size_t root = start;
+        OhlcvBarI val = a[root];
+        for (;;) {
+            size_t child = root * 2 + 1;
+            if (child >= n) break;
+            if (child + 1 < n && bar_i_less(&a[child], &a[child + 1])) child++;
+            if (!bar_i_less(&val, &a[child])) break;
+            a[root] = a[child];
+            root = child;
+        }
+        a[root] = val;
+    }
+    for (size_t end = n; end > 1;) {
+        end--;
+        OhlcvBarI val = a[end];
+        a[end] = a[0];
+        size_t root = 0;
+        for (;;) {
+            size_t child = root * 2 + 1;
+            if (child >= end) break;
+            if (child + 1 < end && bar_i_less(&a[child], &a[child + 1])) child++;
+            if (!bar_i_less(&val, &a[child])) break;
+            a[root] = a[child];
+            root = child;
+        }
+        a[root] = val;
+    }
 }
+
+static inline int bar_f_less(const OhlcvBarF *a, const OhlcvBarF *b) {
+    return a->ts < b->ts || (a->ts == b->ts && a->open_row < b->open_row);
+}
+
+static void ohlcv_heapsort_f(OhlcvBarF *a, size_t n) {
+    if (n < 2) return;
+    for (size_t start = n / 2; start > 0;) {
+        start--;
+        size_t root = start;
+        OhlcvBarF val = a[root];
+        for (;;) {
+            size_t child = root * 2 + 1;
+            if (child >= n) break;
+            if (child + 1 < n && bar_f_less(&a[child], &a[child + 1])) child++;
+            if (!bar_f_less(&val, &a[child])) break;
+            a[root] = a[child];
+            root = child;
+        }
+        a[root] = val;
+    }
+    for (size_t end = n; end > 1;) {
+        end--;
+        OhlcvBarF val = a[end];
+        a[end] = a[0];
+        size_t root = 0;
+        for (;;) {
+            size_t child = root * 2 + 1;
+            if (child >= end) break;
+            if (child + 1 < end && bar_f_less(&a[child], &a[child + 1])) child++;
+            if (!bar_f_less(&val, &a[child])) break;
+            a[root] = a[child];
+            root = child;
+        }
+        a[root] = val;
+    }
+}
+
+/* ---- Inline single-decode `where=` descriptor (avoids double CRC-32 and double block decode) ------------ */
+#define OHLCV_MAX_INLINE_FLT 16
+
+typedef struct {
+    uint32_t col;
+    int8_t   reuse;     /* -1 = own scratch slot; 0 = ts, 1 = px, 2 = qt */
+    uint8_t  phys_kind; /* AURA_KIND_STR / BOOL / INT64 */
+    uint8_t  nullable;
+} OhlcvFltCol;
+
+typedef struct {
+    const FPred *fp;
+    int          ucol;
+    uint8_t      single_str;
+    int32_t      single_id;
+} OhlcvFltPred;
 
 /* ---- Parallel job state (executed on Aura's persistent g_pool via run_pool_job) ------------------------- */
 typedef struct {
-    OhlcvBarI *bars_i;
-    OhlcvBarF *bars_f;
-    size_t     len;
-    size_t     cap;
-    int64_t    rows_seen;
+    OhlcvPage    *pages;
+    size_t        npages;
+    size_t        pages_cap;
+    OhlcvEdgeMeta first_meta;
+    OhlcvEdgeMeta last_meta;
+
+    OhlcvBarI    *bars_i;
+    OhlcvBarF    *bars_f;
+    size_t        len;
+    size_t        cap;
+    int           is_compact;
+    int64_t       rows_seen;
+
     /* Scatter plan (populated after fast-path boundary merge) */
-    size_t     src_start;
-    size_t     dst_off;
-    size_t     copy_len;
+    size_t        src_start;
+    size_t        dst_off;
+    size_t        copy_len;
 } OhlcvChunk;
 
 typedef struct {
@@ -295,9 +473,10 @@ typedef struct {
     int             px_eq_qt;
     int             px_kind, qt_kind;
     uint8_t         px_scale, qt_scale;
-    int             use_i64;       /* 1 = fold in OhlcvBarI; 0 = fold in OhlcvBarF */
+    int             use_i64;       /* 1 = fold in int64/i128; 0 = fold in double */
     int             out_is_ticks;  /* 1 = emit int64_t ticks; 0 = emit double */
     int             verify_crc;
+    int             force_full;    /* 1 = re-fold compact chunks with full per-bar open/close metadata */
     int64_t         tf;
     int64_t         base_ts;
     OhlcvFastDiv    fdiv;
@@ -305,6 +484,11 @@ typedef struct {
     int             has_window;
     int64_t         win_lo, win_hi;
     RowFilter      *flt;
+    int             inline_flt;
+    int             nfltc;
+    int             nfltp;
+    OhlcvFltCol     fltc[OHLCV_MAX_INLINE_FLT];
+    OhlcvFltPred    fltp[OHLCV_MAX_INLINE_FLT];
 
     const int64_t  *blocks;
     const uint8_t  *is_interior;
@@ -321,6 +505,50 @@ typedef struct {
     int64_t        *out_cnt;
 } OhlcvJob;
 
+/* ---- Compact paged SoA management ----------------------------------------------------------------------- */
+static void chunk_pages_free(OhlcvChunk *ch) {
+    for (size_t p = 0; p < ch->npages; p++) {
+        free(ch->pages[p].slab);
+        free(ch->pages[p].vol_hi);
+    }
+    free(ch->pages);
+    ch->pages = NULL;
+    ch->npages = 0;
+    ch->pages_cap = 0;
+}
+
+static int chunk_page_new(OhlcvChunk *ch, OhlcvPage **out_pg) {
+    if (ch->npages >= ch->pages_cap) {
+        size_t ncap = ch->pages_cap ? ch->pages_cap * 2 : 8;
+        OhlcvPage *np = (OhlcvPage *)realloc(ch->pages, ncap * sizeof(OhlcvPage));
+        if (!np) return AURA_ERR_NOMEM;
+        ch->pages = np;
+        ch->pages_cap = ncap;
+    }
+    /* Start tiny (256 bars = 14 KiB) for coarse intervals, ramp to 4096 bars (224 KiB = 32 KiB/col, L1/L2 hot) */
+    const size_t cap = ch->npages == 0 ? 256 : ch->npages == 1 ? 1024 : 4096;
+    void *slab = malloc(cap * 7 * sizeof(int64_t));
+    if (!slab) return AURA_ERR_NOMEM;
+    OhlcvPage *pg = &ch->pages[ch->npages++];
+    pg->slab = slab;
+    pg->vol_hi = NULL;
+    pg->len = 0;
+    pg->cap = cap;
+    *out_pg = pg;
+    return AURA_OK;
+}
+
+static int page_ensure_vol_hi(OhlcvPage *pg, size_t filled) {
+    if (pg->vol_hi) return AURA_OK;
+    int64_t *hi = (int64_t *)malloc(pg->cap * sizeof(int64_t));
+    if (!hi) return AURA_ERR_NOMEM;
+    const int64_t *vlo = (const int64_t *)pg->slab + 5 * pg->cap;
+    for (size_t j = 0; j < filled; j++) hi[j] = vlo[j] < 0 ? -1 : 0;
+    pg->vol_hi = hi;
+    return AURA_OK;
+}
+
+/* ---- Full AoS storage + seeded O(1) open-addressed hash table for OOO chunks ---------------------------- */
 static int chunk_ensure_i(OhlcvChunk *ch, size_t need) {
     if (need <= ch->cap) return AURA_OK;
     size_t ncap = ch->cap ? ch->cap * 2 : 256;
@@ -349,63 +577,152 @@ static int chunk_ensure_f(OhlcvChunk *ch, size_t need) {
     return AURA_OK;
 }
 
-static int ooo_insert_i(OhlcvChunk *ch, size_t *m_ptr, int64_t b, int64_t t, int64_t row, int64_t p, int64_t q) {
-    size_t m = *m_ptr;
-    OhlcvBarI *dst = ch->bars_i;
-    size_t l = 0, r = m;
-    while (l < r) {
-        size_t mid = l + (r - l) / 2;
-        if (dst[mid].ts < b) l = mid + 1;
-        else r = mid;
+typedef struct {
+    uint32_t *slots; /* bar index + 1; 0 = empty */
+    size_t    cap;
+    size_t    mask;
+    uint64_t  seed;
+} OhlcvHT;
+
+static inline uint64_t ohlcv_ht_hash(int64_t ts, uint64_t seed) {
+    uint64_t x = (uint64_t)ts ^ seed;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static int ohlcv_ht_grow_i(OhlcvHT *ht, const OhlcvBarI *bars, size_t m) {
+    size_t ncap = ht->cap ? ht->cap * 2 : 512;
+    while ((m + 1) * 2 > ncap) {
+        if (ncap > SIZE_MAX / (2 * sizeof(uint32_t))) return AURA_ERR_NOMEM;
+        ncap *= 2;
     }
-    if (l < m && dst[l].ts == b) {
-        OhlcvBarI *eb = &dst[l];
-        if (key_before(t, row, eb->open_ts, eb->open_row))   { eb->open = p;  eb->open_ts = t;  eb->open_row = row; }
-        if (key_after(t, row, eb->close_ts, eb->close_row))  { eb->close = p; eb->close_ts = t; eb->close_row = row; }
-        if (p > eb->high) eb->high = p;
-        if (p < eb->low)  eb->low  = p;
-        eb->volume += (i128)q;
-        eb->count++;
-    } else {
-        int rc = chunk_ensure_i(ch, m + 1);
-        if (rc != AURA_OK) return rc;
-        dst = ch->bars_i;
-        if (l < m) memmove(dst + l + 1, dst + l, (m - l) * sizeof(OhlcvBarI));
-        dst[l] = (OhlcvBarI){b, t, row, t, row, p, p, p, p, (i128)q, 1};
-        *m_ptr = m + 1;
+    uint32_t *ns = (uint32_t *)calloc(ncap, sizeof(uint32_t));
+    if (!ns) return AURA_ERR_NOMEM;
+    const size_t nmask = ncap - 1;
+    const uint64_t seed = ht->seed;
+    for (size_t i = 0; i < m; i++) {
+        size_t pos = (size_t)ohlcv_ht_hash(bars[i].ts, seed) & nmask;
+        while (ns[pos]) pos = (pos + 1) & nmask;
+        ns[pos] = (uint32_t)(i + 1);
     }
+    free(ht->slots);
+    ht->slots = ns;
+    ht->cap = ncap;
+    ht->mask = nmask;
     return AURA_OK;
 }
 
-static int ooo_insert_f(OhlcvChunk *ch, size_t *m_ptr, int64_t b, int64_t t, int64_t row, double p, double q) {
-    size_t m = *m_ptr;
-    OhlcvBarF *dst = ch->bars_f;
-    size_t l = 0, r = m;
-    while (l < r) {
-        size_t mid = l + (r - l) / 2;
-        if (dst[mid].ts < b) l = mid + 1;
-        else r = mid;
+static int ohlcv_ht_grow_f(OhlcvHT *ht, const OhlcvBarF *bars, size_t m) {
+    size_t ncap = ht->cap ? ht->cap * 2 : 512;
+    while ((m + 1) * 2 > ncap) {
+        if (ncap > SIZE_MAX / (2 * sizeof(uint32_t))) return AURA_ERR_NOMEM;
+        ncap *= 2;
     }
-    if (l < m && dst[l].ts == b) {
-        OhlcvBarF *eb = &dst[l];
-        if (key_before(t, row, eb->open_ts, eb->open_row))   { eb->open = p;  eb->open_ts = t;  eb->open_row = row; }
-        if (key_after(t, row, eb->close_ts, eb->close_row))  { eb->close = p; eb->close_ts = t; eb->close_row = row; }
-        if (p > eb->high) eb->high = p;
-        if (p < eb->low)  eb->low  = p;
-        eb->volume += q;
-        eb->count++;
-    } else {
-        int rc = chunk_ensure_f(ch, m + 1);
-        if (rc != AURA_OK) return rc;
-        dst = ch->bars_f;
-        if (l < m) memmove(dst + l + 1, dst + l, (m - l) * sizeof(OhlcvBarF));
-        dst[l] = (OhlcvBarF){b, t, row, t, row, p, p, p, p, q, 1};
-        *m_ptr = m + 1;
+    uint32_t *ns = (uint32_t *)calloc(ncap, sizeof(uint32_t));
+    if (!ns) return AURA_ERR_NOMEM;
+    const size_t nmask = ncap - 1;
+    const uint64_t seed = ht->seed;
+    for (size_t i = 0; i < m; i++) {
+        size_t pos = (size_t)ohlcv_ht_hash(bars[i].ts, seed) & nmask;
+        while (ns[pos]) pos = (pos + 1) & nmask;
+        ns[pos] = (uint32_t)(i + 1);
     }
+    free(ht->slots);
+    ht->slots = ns;
+    ht->cap = ncap;
+    ht->mask = nmask;
     return AURA_OK;
 }
 
-/* Per-worker reusable L2-hot block decode scratch (allocated once per worker thread in fold_worker) */
+/* Push completed cur_b (which is strictly > all buckets already in ht) into bars_i + ht in O(1) */
+static int ohlcv_ht_push_new_i(OhlcvChunk *ch, OhlcvHT *ht, size_t *m_ptr, OhlcvBarI bar) {
+    size_t m = *m_ptr;
+    if (m >= (size_t)UINT32_MAX - 1) return AURA_ERR_NOMEM;
+    int rc = chunk_ensure_i(ch, m + 1);
+    if (rc != AURA_OK) return rc;
+    if ((m + 1) * 2 > ht->cap) {
+        rc = ohlcv_ht_grow_i(ht, ch->bars_i, m);
+        if (rc != AURA_OK) return rc;
+    }
+    ch->bars_i[m] = bar;
+    size_t pos = (size_t)ohlcv_ht_hash(bar.ts, ht->seed) & ht->mask;
+    while (ht->slots[pos]) pos = (pos + 1) & ht->mask;
+    ht->slots[pos] = (uint32_t)(m + 1);
+    *m_ptr = m + 1;
+    return AURA_OK;
+}
+
+static int ohlcv_ht_push_new_f(OhlcvChunk *ch, OhlcvHT *ht, size_t *m_ptr, OhlcvBarF bar) {
+    size_t m = *m_ptr;
+    if (m >= (size_t)UINT32_MAX - 1) return AURA_ERR_NOMEM;
+    int rc = chunk_ensure_f(ch, m + 1);
+    if (rc != AURA_OK) return rc;
+    if ((m + 1) * 2 > ht->cap) {
+        rc = ohlcv_ht_grow_f(ht, ch->bars_f, m);
+        if (rc != AURA_OK) return rc;
+    }
+    ch->bars_f[m] = bar;
+    size_t pos = (size_t)ohlcv_ht_hash(bar.ts, ht->seed) & ht->mask;
+    while (ht->slots[pos]) pos = (pos + 1) & ht->mask;
+    ht->slots[pos] = (uint32_t)(m + 1);
+    *m_ptr = m + 1;
+    return AURA_OK;
+}
+
+/* Fold an out-of-order row (b < cur_b) into bars_i via ht in O(1), preserving exact row-by-row order */
+static int ohlcv_ht_ooo_i(OhlcvChunk *ch, OhlcvHT *ht, size_t *m_ptr, int64_t b, int64_t t, int64_t row,
+                          int64_t p, int64_t q) {
+    if (ht->cap) {
+        OhlcvBarI *dst = ch->bars_i;
+        size_t pos = (size_t)ohlcv_ht_hash(b, ht->seed) & ht->mask;
+        for (;;) {
+            uint32_t s = ht->slots[pos];
+            if (!s) break;
+            OhlcvBarI *eb = &dst[s - 1];
+            if (eb->ts == b) {
+                if (key_before(t, row, eb->open_ts, eb->open_row))  { eb->open = p;  eb->open_ts = t;  eb->open_row = row; }
+                if (key_after(t, row, eb->close_ts, eb->close_row)) { eb->close = p; eb->close_ts = t; eb->close_row = row; }
+                if (p > eb->high) eb->high = p;
+                if (p < eb->low)  eb->low  = p;
+                eb->volume += (i128)q;
+                eb->count++;
+                return AURA_OK;
+            }
+            pos = (pos + 1) & ht->mask;
+        }
+    }
+    return ohlcv_ht_push_new_i(ch, ht, m_ptr, (OhlcvBarI){b, t, row, t, row, p, p, p, p, (i128)q, 1});
+}
+
+static int ohlcv_ht_ooo_f(OhlcvChunk *ch, OhlcvHT *ht, size_t *m_ptr, int64_t b, int64_t t, int64_t row,
+                          double p, double q) {
+    if (ht->cap) {
+        OhlcvBarF *dst = ch->bars_f;
+        size_t pos = (size_t)ohlcv_ht_hash(b, ht->seed) & ht->mask;
+        for (;;) {
+            uint32_t s = ht->slots[pos];
+            if (!s) break;
+            OhlcvBarF *eb = &dst[s - 1];
+            if (eb->ts == b) {
+                if (key_before(t, row, eb->open_ts, eb->open_row))  { eb->open = p;  eb->open_ts = t;  eb->open_row = row; }
+                if (key_after(t, row, eb->close_ts, eb->close_row)) { eb->close = p; eb->close_ts = t; eb->close_row = row; }
+                if (p > eb->high) eb->high = p;
+                if (p < eb->low)  eb->low  = p;
+                eb->volume += q;
+                eb->count++;
+                return AURA_OK;
+            }
+            pos = (pos + 1) & ht->mask;
+        }
+    }
+    return ohlcv_ht_push_new_f(ch, ht, m_ptr, (OhlcvBarF){b, t, row, t, row, p, p, p, p, q, 1});
+}
+
+/* ---- Per-worker reusable L2-hot block decode scratch ---------------------------------------------------- */
 typedef struct {
     size_t   cap;
     int64_t *ts;
@@ -413,9 +730,12 @@ typedef struct {
     void    *qt;
     double  *px_w;
     double  *qt_w;
-    uint8_t *ts_null;
+    uint8_t *ts_null;  /* 1-bit validity bitmap (ceil(cap / 8) bytes) */
     uint8_t *px_null;
     uint8_t *qt_null;
+    void    *fdat[OHLCV_MAX_INLINE_FLT];
+    uint8_t *fnul[OHLCV_MAX_INLINE_FLT]; /* 1-bit validity bitmap */
+    uint8_t *rmask;
 } OhlcvScratch;
 
 static void ohlcv_scratch_free(OhlcvScratch *s) {
@@ -427,30 +747,278 @@ static void ohlcv_scratch_free(OhlcvScratch *s) {
     free(s->ts_null);
     free(s->px_null);
     free(s->qt_null);
+    for (int i = 0; i < OHLCV_MAX_INLINE_FLT; i++) {
+        free(s->fdat[i]);
+        free(s->fnul[i]);
+    }
+    free(s->rmask);
     memset(s, 0, sizeof *s);
 }
 
 static int ohlcv_scratch_ensure(OhlcvScratch *s, size_t need, int need_qt, int need_px_w, int need_qt_w,
-                                int ts_nul, int px_nul, int qt_nul) {
+                                int ts_nul, int px_nul, int qt_nul, const OhlcvJob *J) {
     if (need <= s->cap) return AURA_OK;
     ohlcv_scratch_free(s);
     size_t cap = need < 65536 ? 65536 : need;
     size_t bytes8 = ((cap * 8 + 63) / 64) * 64;
+    size_t bm_bytes = ((cap + 7) >> 3) + 8;
     s->ts = (int64_t *)aura_aligned_alloc(64, bytes8);
     s->px = aura_aligned_alloc(64, bytes8);
     if (need_qt) s->qt = aura_aligned_alloc(64, bytes8);
     if (need_px_w) s->px_w = (double *)aura_aligned_alloc(64, bytes8);
     if (need_qt_w) s->qt_w = (double *)aura_aligned_alloc(64, bytes8);
-    if (ts_nul) s->ts_null = (uint8_t *)malloc(cap);
-    if (px_nul) s->px_null = (uint8_t *)malloc(cap);
-    if (qt_nul) s->qt_null = (uint8_t *)malloc(cap);
+    if (ts_nul) s->ts_null = (uint8_t *)malloc(bm_bytes);
+    if (px_nul) s->px_null = (uint8_t *)malloc(bm_bytes);
+    if (qt_nul) s->qt_null = (uint8_t *)malloc(bm_bytes);
     if (!s->ts || !s->px || (need_qt && !s->qt) || (need_px_w && !s->px_w) || (need_qt_w && !s->qt_w) ||
         (ts_nul && !s->ts_null) || (px_nul && !s->px_null) || (qt_nul && !s->qt_null)) {
         ohlcv_scratch_free(s);
         return AURA_ERR_NOMEM;
     }
+    if (J->inline_flt && J->nfltp > 0) {
+        s->rmask = (uint8_t *)malloc(cap);
+        if (!s->rmask) { ohlcv_scratch_free(s); return AURA_ERR_NOMEM; }
+        for (int u = 0; u < J->nfltc; u++) {
+            if (J->fltc[u].reuse >= 0) continue;
+            size_t esz = J->fltc[u].phys_kind == AURA_KIND_BOOL ? 1 :
+                         J->fltc[u].phys_kind == AURA_KIND_STR  ? 4 : 8;
+            s->fdat[u] = malloc(cap * esz);
+            if (!s->fdat[u]) { ohlcv_scratch_free(s); return AURA_ERR_NOMEM; }
+            if (J->fltc[u].nullable) {
+                s->fnul[u] = (uint8_t *)malloc(bm_bytes);
+                if (!s->fnul[u]) { ohlcv_scratch_free(s); return AURA_ERR_NOMEM; }
+            }
+        }
+    }
     s->cap = cap;
     return AURA_OK;
+}
+
+/* Evaluate compiled inline predicates directly over decoded scratch buffers into sc->rmask[0..n). */
+static int64_t ohlcv_eval_inline_flt(const OhlcvJob *J, const OhlcvScratch *sc, int64_t n) {
+    uint8_t *restrict m = sc->rmask;
+    for (int p = 0; p < J->nfltp; p++) {
+        const OhlcvFltPred *op = &J->fltp[p];
+        const FPred *P = op->fp;
+        const OhlcvFltCol *fc = &J->fltc[op->ucol];
+        const void *dat = fc->reuse == 0 ? (const void *)sc->ts :
+                          fc->reuse == 1 ? sc->px :
+                          fc->reuse == 2 ? sc->qt : sc->fdat[op->ucol];
+        const uint8_t *bm = NULL;
+        if (fc->nullable) {
+            const uint8_t *raw_bm = fc->reuse == 0 ? sc->ts_null :
+                                    fc->reuse == 1 ? sc->px_null :
+                                    fc->reuse == 2 ? sc->qt_null : sc->fnul[op->ucol];
+            if (raw_bm && ohlcv_bitmap_has_null(raw_bm, n)) bm = raw_bm;
+        }
+        const int first = (p == 0);
+        if (fc->phys_kind == AURA_KIND_STR) {
+            const int32_t *restrict ids = (const int32_t *)dat;
+            if (!bm && op->single_str) {
+                const int32_t tid = op->single_id;
+                if (first) {
+                    for (int64_t i = 0; i < n; i++) m[i] = (uint8_t)(ids[i] == tid);
+                } else {
+                    for (int64_t i = 0; i < n; i++) m[i] &= (uint8_t)(ids[i] == tid);
+                }
+            } else {
+                const uint8_t *restrict lut = P->lut;
+                const uint64_t nlut = (uint64_t)P->nlut;
+                const uint8_t wn = P->want_null;
+                if (!bm) {
+                    if (first) {
+                        for (int64_t i = 0; i < n; i++) {
+                            uint64_t id = (uint64_t)(int64_t)ids[i];
+                            m[i] = id < nlut ? lut[id] : 0;
+                        }
+                    } else {
+                        for (int64_t i = 0; i < n; i++) {
+                            uint64_t id = (uint64_t)(int64_t)ids[i];
+                            m[i] &= id < nlut ? lut[id] : 0;
+                        }
+                    }
+                } else {
+                    for (int64_t i = 0; i < n; i++) {
+                        uint8_t hit;
+                        if (ohlcv_bitmap_is_null(bm, i)) hit = wn;
+                        else {
+                            uint64_t id = (uint64_t)(int64_t)ids[i];
+                            hit = id < nlut ? lut[id] : 0;
+                        }
+                        m[i] = first ? hit : (uint8_t)(m[i] & hit);
+                    }
+                }
+            }
+        } else if (fc->phys_kind == AURA_KIND_BOOL) {
+            const uint8_t *restrict bv = (const uint8_t *)dat;
+            const uint8_t wt = P->want_true, wf = P->want_false, wn = P->want_null;
+            if (!bm) {
+                if (first) {
+                    for (int64_t i = 0; i < n; i++) m[i] = bv[i] ? wt : wf;
+                } else {
+                    for (int64_t i = 0; i < n; i++) m[i] &= bv[i] ? wt : wf;
+                }
+            } else {
+                for (int64_t i = 0; i < n; i++) {
+                    uint8_t hit = ohlcv_bitmap_is_null(bm, i) ? wn : (bv[i] ? wt : wf);
+                    m[i] = first ? hit : (uint8_t)(m[i] & hit);
+                }
+            }
+        } else if (P->cmp == FV_U64) {
+            const uint64_t *restrict uv = (const uint64_t *)dat;
+            const uint8_t wn = P->want_null;
+            if (!bm && P->n == 1) {
+                const uint64_t t0 = P->u64[0];
+                if (first) { for (int64_t i = 0; i < n; i++) m[i] = (uint8_t)(uv[i] == t0); }
+                else       { for (int64_t i = 0; i < n; i++) m[i] &= (uint8_t)(uv[i] == t0); }
+            } else if (!bm && P->n == 2) {
+                const uint64_t t0 = P->u64[0], t1 = P->u64[1];
+                if (first) { for (int64_t i = 0; i < n; i++) m[i] = (uint8_t)((uv[i] == t0) | (uv[i] == t1)); }
+                else       { for (int64_t i = 0; i < n; i++) m[i] &= (uint8_t)((uv[i] == t0) | (uv[i] == t1)); }
+            } else {
+                for (int64_t i = 0; i < n; i++) {
+                    uint8_t hit = (bm && ohlcv_bitmap_is_null(bm, i)) ? wn : (uint8_t)(P->n > 0 && has_u64(P, uv[i]));
+                    m[i] = first ? hit : (uint8_t)(m[i] & hit);
+                }
+            }
+        } else {
+            const int64_t *restrict iv = (const int64_t *)dat;
+            const uint8_t wn = P->want_null;
+            if (!bm && P->n == 1) {
+                const int64_t t0 = P->i64[0];
+                if (first) { for (int64_t i = 0; i < n; i++) m[i] = (uint8_t)(iv[i] == t0); }
+                else       { for (int64_t i = 0; i < n; i++) m[i] &= (uint8_t)(iv[i] == t0); }
+            } else if (!bm && P->n == 2) {
+                const int64_t t0 = P->i64[0], t1 = P->i64[1];
+                if (first) { for (int64_t i = 0; i < n; i++) m[i] = (uint8_t)((iv[i] == t0) | (iv[i] == t1)); }
+                else       { for (int64_t i = 0; i < n; i++) m[i] &= (uint8_t)((iv[i] == t0) | (iv[i] == t1)); }
+            } else {
+                for (int64_t i = 0; i < n; i++) {
+                    uint8_t hit = (bm && ohlcv_bitmap_is_null(bm, i)) ? wn : (uint8_t)(P->n > 0 && has_i64(P, iv[i]));
+                    m[i] = first ? hit : (uint8_t)(m[i] & hit);
+                }
+            }
+        }
+    }
+    int64_t kept = 0;
+    for (int64_t i = 0; i < n; i++) kept += m[i];
+    return kept;
+}
+
+/* Cold-path bar push / OOO helpers kept noinline so the hot fold loops stay 100% register-resident with zero spills */
+static __attribute__((noinline)) int ohlcv_push_i_cold(
+    OhlcvChunk *ch, OhlcvHT *ht, int use_compact, OhlcvPage **apg_p, int64_t **sb_p,
+    size_t *p_cap_p, size_t *p_idx_p, size_t *p_fast_lim_p, size_t *m_p,
+    int64_t cur_b, int64_t op_ts, int64_t op_row, int64_t cl_ts, int64_t cl_row,
+    int64_t op_i, int64_t hi_i, int64_t lo_i, int64_t cl_i, i128 vol_i, int64_t cnt) {
+    if (!use_compact) {
+        return ohlcv_ht_push_new_i(ch, ht, m_p,
+                                   (OhlcvBarI){cur_b, op_ts, op_row, cl_ts, cl_row,
+                                               op_i, hi_i, lo_i, cl_i, vol_i, cnt});
+    }
+    OhlcvPage *apg = *apg_p;
+    size_t p_idx = *p_idx_p, p_cap = *p_cap_p;
+    if (p_idx >= p_cap) {
+        if (apg) apg->len = p_idx;
+        int rc = chunk_page_new(ch, &apg);
+        if (rc != AURA_OK) return rc;
+        *apg_p = apg;
+        *sb_p = (int64_t *)apg->slab;
+        p_cap = *p_cap_p = apg->cap;
+        p_idx = 0;
+    }
+    if (*m_p == 0) ch->first_meta = (OhlcvEdgeMeta){op_ts, op_row, cl_ts, cl_row};
+    int64_t *sb = *sb_p;
+    sb[0 * p_cap + p_idx] = cur_b;
+    sb[1 * p_cap + p_idx] = op_i;
+    sb[2 * p_cap + p_idx] = hi_i;
+    sb[3 * p_cap + p_idx] = lo_i;
+    sb[4 * p_cap + p_idx] = cl_i;
+    sb[5 * p_cap + p_idx] = ohlcv_i128_lo(vol_i);
+    sb[6 * p_cap + p_idx] = cnt;
+    if (apg->vol_hi != NULL || vol_i < (i128)INT64_MIN || vol_i > (i128)INT64_MAX) {
+        int rc = page_ensure_vol_hi(apg, p_idx);
+        if (rc != AURA_OK) return rc;
+        apg->vol_hi[p_idx] = ohlcv_i128_hi(vol_i);
+        *p_fast_lim_p = 0;
+    } else {
+        *p_fast_lim_p = p_cap;
+    }
+    *p_idx_p = p_idx + 1;
+    (*m_p)++;
+    return AURA_OK;
+}
+
+static __attribute__((noinline)) int ohlcv_push_f_cold(
+    OhlcvChunk *ch, OhlcvHT *ht, int use_compact, OhlcvPage **apg_p, int64_t **sb_p,
+    size_t *p_cap_p, size_t *p_idx_p, size_t *p_fast_lim_p, size_t *m_p,
+    int64_t cur_b, int64_t op_ts, int64_t op_row, int64_t cl_ts, int64_t cl_row,
+    double op_f, double hi_f, double lo_f, double cl_f, double vol_f, int64_t cnt) {
+    if (!use_compact) {
+        return ohlcv_ht_push_new_f(ch, ht, m_p,
+                                   (OhlcvBarF){cur_b, op_ts, op_row, cl_ts, cl_row,
+                                               op_f, hi_f, lo_f, cl_f, vol_f, cnt});
+    }
+    OhlcvPage *apg = *apg_p;
+    size_t p_idx = *p_idx_p, p_cap = *p_cap_p;
+    if (p_idx >= p_cap) {
+        if (apg) apg->len = p_idx;
+        int rc = chunk_page_new(ch, &apg);
+        if (rc != AURA_OK) return rc;
+        *apg_p = apg;
+        *sb_p = (int64_t *)apg->slab;
+        p_cap = *p_cap_p = apg->cap;
+        p_idx = 0;
+    }
+    if (*m_p == 0) ch->first_meta = (OhlcvEdgeMeta){op_ts, op_row, cl_ts, cl_row};
+    int64_t *sb = *sb_p;
+    double *db = (double *)apg->slab;
+    sb[0 * p_cap + p_idx] = cur_b;
+    db[1 * p_cap + p_idx] = op_f;
+    db[2 * p_cap + p_idx] = hi_f;
+    db[3 * p_cap + p_idx] = lo_f;
+    db[4 * p_cap + p_idx] = cl_f;
+    db[5 * p_cap + p_idx] = vol_f;
+    sb[6 * p_cap + p_idx] = cnt;
+    *p_fast_lim_p = p_cap;
+    *p_idx_p = p_idx + 1;
+    (*m_p)++;
+    return AURA_OK;
+}
+
+/* Returns AURA_OK (0) on fold, 1 if chunk must restart in full mode, or < 0 on error. */
+static __attribute__((noinline)) int ohlcv_ooo_i_cold(
+    OhlcvChunk *ch, OhlcvHT *ht, int *use_compact_p, OhlcvPage **apg_p, int64_t **sb_p,
+    size_t *p_cap_p, size_t *p_idx_p, size_t *p_fast_lim_p, size_t *m_p,
+    int64_t t, int64_t base_ts, int64_t tf, OhlcvFastDiv fdiv, int64_t row, int64_t p, int64_t q) {
+    if (*use_compact_p) {
+        if (*m_p == 0) {
+            *use_compact_p = 0;
+            chunk_pages_free(ch);
+            *apg_p = NULL; *sb_p = NULL; *p_cap_p = *p_idx_p = *p_fast_lim_p = 0;
+        } else {
+            return 1; /* restart chunk in full mode */
+        }
+    }
+    int64_t b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);
+    return ohlcv_ht_ooo_i(ch, ht, m_p, b, t, row, p, q);
+}
+
+static __attribute__((noinline)) int ohlcv_ooo_f_cold(
+    OhlcvChunk *ch, OhlcvHT *ht, int *use_compact_p, OhlcvPage **apg_p, int64_t **sb_p,
+    size_t *p_cap_p, size_t *p_idx_p, size_t *p_fast_lim_p, size_t *m_p,
+    int64_t t, int64_t base_ts, int64_t tf, OhlcvFastDiv fdiv, int64_t row, double p, double q) {
+    if (*use_compact_p) {
+        if (*m_p == 0) {
+            *use_compact_p = 0;
+            chunk_pages_free(ch);
+            *apg_p = NULL; *sb_p = NULL; *p_cap_p = *p_idx_p = *p_fast_lim_p = 0;
+        } else {
+            return 1; /* restart chunk in full mode */
+        }
+    }
+    int64_t b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);
+    return ohlcv_ht_ooo_f(ch, ht, m_p, b, t, row, p, q);
 }
 
 static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScratch *sc) {
@@ -476,9 +1044,21 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
     const int64_t base_ts = J->base_ts;
     const OhlcvFastDiv fdiv = J->fdiv;
 
+    int use_compact = J->force_full ? 0 : 1;
+    OhlcvHT ht;
+    memset(&ht, 0, sizeof ht);
+    ht.seed = ((uint64_t)(uintptr_t)ch) ^ ((uint64_t)tf * 0x9e3779b97f4a7c15ULL) ^ 0x243f6a8885a308d3ULL;
+
+restart_full:;
     int rc = AURA_OK;
     int has_cur = 0;
     size_t m = 0;
+    ch->rows_seen = 0;
+
+    /* Minimal compact page cursor: only 4 locals (p_fast_lim == 0 forces cold helper for bar 0 / full mode / vol_hi) */
+    OhlcvPage *apg = NULL;
+    int64_t *sb = NULL;
+    size_t p_idx = 0, p_cap = 0, p_fast_lim = 0;
 
     /* Active bar state in registers */
     int64_t cur_b = 0, op_ts = 0, op_row = 0, cl_ts = 0, cl_row = 0, cnt = 0;
@@ -486,7 +1066,59 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
     i128    vol_i = 0;
     double  op_f = 0.0, hi_f = 0.0, lo_f = 0.0, cl_f = 0.0, vol_f = 0.0;
 
-    for (int64_t k = k0; k < k1 && rc == AURA_OK; k++) {
+    int restart_needed = 0;
+
+#define PUSH_I(V) do {                                                                                         \
+    i128 vv_ = (V);                                                                                            \
+    if (__builtin_expect(p_idx < p_fast_lim && (i128)(int64_t)vv_ == vv_, 1)) {                                \
+        sb[0 * p_cap + p_idx] = cur_b;                                                                         \
+        sb[1 * p_cap + p_idx] = op_i;                                                                          \
+        sb[2 * p_cap + p_idx] = hi_i;                                                                          \
+        sb[3 * p_cap + p_idx] = lo_i;                                                                          \
+        sb[4 * p_cap + p_idx] = cl_i;                                                                          \
+        sb[5 * p_cap + p_idx] = (int64_t)vv_;                                                                  \
+        sb[6 * p_cap + p_idx] = cnt;                                                                           \
+        p_idx++;                                                                                               \
+        m++;                                                                                                   \
+    } else {                                                                                                   \
+        rc = ohlcv_push_i_cold(ch, &ht, use_compact, &apg, &sb, &p_cap, &p_idx, &p_fast_lim, &m,               \
+                               cur_b, op_ts, op_row, cl_ts, cl_row, op_i, hi_i, lo_i, cl_i, vv_, cnt);         \
+    }                                                                                                          \
+} while (0)
+
+#define OOO_I(Q) do {                                                                                          \
+    int orc_ = ohlcv_ooo_i_cold(ch, &ht, &use_compact, &apg, &sb, &p_cap, &p_idx, &p_fast_lim, &m,             \
+                                t, base_ts, tf, fdiv, row0 + i, p, (Q));                                       \
+    if (orc_ == 1) { restart_needed = 1; break; }                                                              \
+    rc = orc_;                                                                                                 \
+} while (0)
+
+#define PUSH_F(V) do {                                                                                         \
+    if (__builtin_expect(p_idx < p_fast_lim, 1)) {                                                             \
+        double *db_ = (double *)sb;                                                                            \
+        sb[0 * p_cap + p_idx]  = cur_b;                                                                        \
+        db_[1 * p_cap + p_idx] = op_f;                                                                         \
+        db_[2 * p_cap + p_idx] = hi_f;                                                                         \
+        db_[3 * p_cap + p_idx] = lo_f;                                                                         \
+        db_[4 * p_cap + p_idx] = cl_f;                                                                         \
+        db_[5 * p_cap + p_idx] = (V);                                                                          \
+        sb[6 * p_cap + p_idx]  = cnt;                                                                          \
+        p_idx++;                                                                                               \
+        m++;                                                                                                   \
+    } else {                                                                                                   \
+        rc = ohlcv_push_f_cold(ch, &ht, use_compact, &apg, &sb, &p_cap, &p_idx, &p_fast_lim, &m,               \
+                               cur_b, op_ts, op_row, cl_ts, cl_row, op_f, hi_f, lo_f, cl_f, (V), cnt);         \
+    }                                                                                                          \
+} while (0)
+
+#define OOO_F(Q) do {                                                                                          \
+    int orc_ = ohlcv_ooo_f_cold(ch, &ht, &use_compact, &apg, &sb, &p_cap, &p_idx, &p_fast_lim, &m,             \
+                                t, base_ts, tf, fdiv, row0 + i, p, (Q));                                       \
+    if (orc_ == 1) { restart_needed = 1; break; }                                                              \
+    rc = orc_;                                                                                                 \
+} while (0)
+
+    for (int64_t k = k0; k < k1 && rc == AURA_OK && !restart_needed; k++) {
         if (__atomic_load_n(&J->rc, __ATOMIC_RELAXED) != 0) break;
         const int64_t blk = J->blocks[k];
         const AuraBlockInfo *bi = &f->blocks[blk];
@@ -494,92 +1126,144 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
         if (n <= 0) continue;
 
         uint8_t *rmask = NULL;
-        int64_t rn = 0, rkept = n;
-        if (J->flt) {
+        int rmask_owned = 0;
+        if (J->flt && !J->inline_flt) {
+            int64_t rn = 0, rkept = n;
             rc = filter_rows(J->flt, blk, blk + 1, NULL, &rmask, &rn, &rkept);
             if (rc != AURA_OK) break;
             if (rkept == 0) { free(rmask); continue; }
             if (rn != n) { free(rmask); rc = AURA_ERR_CORRUPT; break; }
-            if (rkept == n) { free(rmask); rmask = NULL; } /* every row matched: take fast path */
+            if (rkept == n) { free(rmask); rmask = NULL; }
+            else rmask_owned = 1;
         }
 
         rc = ohlcv_scratch_ensure(sc, (size_t)n, J->has_qty && !J->px_eq_qt, need_px_w, need_qt_w,
-                                  ts_nul, px_nul, qt_nul);
-        if (rc != AURA_OK) { free(rmask); break; }
+                                  ts_nul, px_nul, qt_nul, J);
+        if (rc != AURA_OK) { if (rmask_owned) free(rmask); break; }
 
         const uint8_t *bptr = f->data + bi->offset;
-        if (J->verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32) {
-            free(rmask);
+        /* When !inline_flt and J->flt ran filter_rows, filter_rows already checked CRC on blk when verify_crc==1 */
+        const int do_crc = J->verify_crc && (J->inline_flt || !J->flt);
+        if (do_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32) {
+            if (rmask_owned) free(rmask);
             rc = terr(AURA_ERR_CRC, "ohlcv: block %lld checksum mismatch", (long long)blk);
             break;
         }
 
         out_cols[J->col_ts].data = sc->ts;
         out_cols[J->col_ts].nulls = sc->ts_null;
-        out_cols[J->col_ts].out_is_f64 = 0;
+        out_cols[J->col_ts].out_is_f64 = ts_nul ? AURA_OUT_BITMAP_NULLS : 0;
 
         out_cols[J->col_px].data = sc->px;
         out_cols[J->col_px].nulls = sc->px_null;
-        out_cols[J->col_px].out_is_f64 = (!J->use_i64 && J->px_kind == OCOL_F64) ? AURA_OUT_F64 : 0;
+        out_cols[J->col_px].out_is_f64 = (uint8_t)(((!J->use_i64 && J->px_kind == OCOL_F64) ? AURA_OUT_F64 : 0) |
+                                                   (px_nul ? AURA_OUT_BITMAP_NULLS : 0));
 
         if (J->has_qty && !J->px_eq_qt) {
             out_cols[J->col_qt].data = sc->qt;
             out_cols[J->col_qt].nulls = sc->qt_null;
-            out_cols[J->col_qt].out_is_f64 = (!J->use_i64 && J->qt_kind == OCOL_F64) ? AURA_OUT_F64 : 0;
+            out_cols[J->col_qt].out_is_f64 = (uint8_t)(((!J->use_i64 && J->qt_kind == OCOL_F64) ? AURA_OUT_F64 : 0) |
+                                                       (qt_nul ? AURA_OUT_BITMAP_NULLS : 0));
+        }
+
+        if (J->inline_flt) {
+            for (int u = 0; u < J->nfltc; u++) {
+                if (J->fltc[u].reuse >= 0) continue;
+                uint32_t fc = J->fltc[u].col;
+                out_cols[fc].data = sc->fdat[u];
+                out_cols[fc].nulls = sc->fnul[u];
+                out_cols[fc].out_is_f64 = J->fltc[u].nullable ? AURA_OUT_BITMAP_NULLS : 0;
+            }
         }
 
         ws->cur_block = 0;
         __atomic_fetch_add(&g_blocks_decoded, 1, __ATOMIC_RELAXED);
         rc = decode_block_isa(s, f->str_count, ws, bptr, (int64_t)bi->len, bi->parent_rows, bi->child_rows,
                               bi->child_row0, 0, 0, &J->exec_mask, &J->want_mask, out_cols, NULL, NULL, 0);
-        if (rc != AURA_OK) { free(rmask); break; }
+        if (rc != AURA_OK) { if (rmask_owned) free(rmask); break; }
 
         const int64_t *restrict ts = sc->ts;
         const int64_t row0 = bi->parent_row0;
-        const uint8_t *tn = (ts_nul && memchr(sc->ts_null, 1, (size_t)n) != NULL) ? sc->ts_null : NULL;
-        const uint8_t *pn = (px_nul && memchr(sc->px_null, 1, (size_t)n) != NULL) ? sc->px_null : NULL;
+        const uint8_t *tn = (ts_nul && ohlcv_bitmap_has_null(sc->ts_null, n)) ? sc->ts_null : NULL;
+        const uint8_t *pn = (px_nul && ohlcv_bitmap_has_null(sc->px_null, n)) ? sc->px_null : NULL;
         const uint8_t *qn = NULL;
         if (J->has_qty) {
             if (J->px_eq_qt) qn = pn;
-            else if (qt_nul && memchr(sc->qt_null, 1, (size_t)n) != NULL) qn = sc->qt_null;
+            else if (qt_nul && ohlcv_bitmap_has_null(sc->qt_null, n)) qn = sc->qt_null;
+        }
+        const int check_win = J->has_window && !J->is_interior[k];
+
+        /* Zero-rmask direct single-ID STR filter fast path (e.g., where={"sym": "BTC"}) */
+        const int32_t *direct_str_ids = NULL;
+        int32_t direct_str_tid = 0;
+        if (J->inline_flt && J->nfltp > 0) {
+            int can_direct = (J->nfltp == 1 && J->fltp[0].single_str &&
+                              !check_win && !tn && !pn && !qn);
+            if (can_direct) {
+                const OhlcvFltCol *fc = &J->fltc[J->fltp[0].ucol];
+                const uint8_t *fbm = (fc->nullable && fc->reuse < 0) ? sc->fnul[J->fltp[0].ucol] : NULL;
+                if (fc->reuse < 0 && (!fbm || !ohlcv_bitmap_has_null(fbm, n))) {
+                    direct_str_ids = (const int32_t *)sc->fdat[J->fltp[0].ucol];
+                    direct_str_tid = J->fltp[0].single_id;
+                } else {
+                    can_direct = 0;
+                }
+            }
+            if (!can_direct) {
+                int64_t rkept = ohlcv_eval_inline_flt(J, sc, n);
+                if (rkept == 0) continue;
+                if (rkept < n) rmask = sc->rmask;
+            }
         }
 
-        const int check_win = J->has_window && !J->is_interior[k];
         const int slow_checks = check_win || rmask != NULL || tn != NULL || pn != NULL || qn != NULL;
-
-#define PUSH_I(V) do {                                                                                         \
-    if (__builtin_expect(m >= ch->cap, 0)) {                                                                   \
-        rc = chunk_ensure_i(ch, m + 1);                                                                        \
-        if (rc != AURA_OK) break;                                                                              \
-        dst = ch->bars_i;                                                                                      \
-    }                                                                                                          \
-    dst[m++] = (OhlcvBarI){cur_b, op_ts, op_row, cl_ts, cl_row, op_i, hi_i, lo_i, cl_i, (V), cnt};             \
-} while (0)
-#define OOO_I(Q) do {                                                                                          \
-    int64_t b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);                                                       \
-    rc = ooo_insert_i(ch, &m, b, t, row0 + i, p, (Q));                                                         \
-    dst = ch->bars_i;                                                                                          \
-} while (0)
-#define PUSH_F(V) do {                                                                                         \
-    if (__builtin_expect(m >= ch->cap, 0)) {                                                                   \
-        rc = chunk_ensure_f(ch, m + 1);                                                                        \
-        if (rc != AURA_OK) break;                                                                              \
-        dst = ch->bars_f;                                                                                      \
-    }                                                                                                          \
-    dst[m++] = (OhlcvBarF){cur_b, op_ts, op_row, cl_ts, cl_row, op_f, hi_f, lo_f, cl_f, (V), cnt};             \
-} while (0)
-#define OOO_F(Q) do {                                                                                          \
-    int64_t b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);                                                       \
-    rc = ooo_insert_f(ch, &m, b, t, row0 + i, p, (Q));                                                         \
-    dst = ch->bars_f;                                                                                          \
-} while (0)
 
         if (J->use_i64) {
             const int64_t *restrict px = (const int64_t *)sc->px;
             const int64_t *restrict qt = J->has_qty ? (J->px_eq_qt ? px : (const int64_t *)sc->qt) : NULL;
-            OhlcvBarI *restrict dst = ch->bars_i;
 
-            if (!slow_checks) {
+            if (direct_str_ids) {
+                const int32_t *restrict fids = direct_str_ids;
+                const int32_t tid = direct_str_tid;
+                int64_t matched = 0;
+                for (int64_t i = 0; i < n && rc == AURA_OK; i++) {
+                    if (fids[i] != tid) continue;
+                    int64_t t = ts[i], p = px[i], q = qt ? qt[i] : 0;
+                    matched++;
+                    if (!has_cur) {
+                        cur_b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);
+                        op_ts = cl_ts = t;
+                        op_row = cl_row = row0 + i;
+                        op_i = hi_i = lo_i = cl_i = p;
+                        vol_i = (i128)q;
+                        cnt = 1;
+                        has_cur = 1;
+                    } else if (__builtin_expect(((uint64_t)t - (uint64_t)cur_b) < utf, 1)) {
+                        if (__builtin_expect(t >= cl_ts, 1)) {
+                            cl_ts = t; cl_row = row0 + i; cl_i = p;
+                        } else if (key_before(t, row0 + i, op_ts, op_row)) {
+                            op_ts = t; op_row = row0 + i; op_i = p;
+                        }
+                        hi_i = p > hi_i ? p : hi_i;
+                        lo_i = p < lo_i ? p : lo_i;
+                        vol_i += (i128)q;
+                        cnt++;
+                    } else if (__builtin_expect(t >= cur_b, 1)) {
+                        PUSH_I(vol_i);
+                        if (rc != AURA_OK) break;
+                        cur_b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);
+                        op_ts = cl_ts = t;
+                        op_row = cl_row = row0 + i;
+                        op_i = hi_i = lo_i = cl_i = p;
+                        vol_i = (i128)q;
+                        cnt = 1;
+                    } else {
+                        OOO_I(q);
+                        if (restart_needed) break;
+                    }
+                }
+                if (!restart_needed) ch->rows_seen += matched;
+            } else if (!slow_checks) {
                 int64_t i = 0;
                 if (!has_cur) {
                     int64_t t = ts[0];
@@ -617,6 +1301,7 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
                             cnt = 1;
                         } else {
                             OOO_I(q);
+                            if (restart_needed) break;
                         }
                     }
                 } else {
@@ -641,18 +1326,19 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
                             cnt = 1;
                         } else {
                             OOO_I(0);
+                            if (restart_needed) break;
                         }
                     }
                 }
             } else {
                 for (int64_t i = 0; i < n && rc == AURA_OK; i++) {
                     if (rmask && !rmask[i]) continue;
-                    if (tn && tn[i]) continue;
-                    if (pn && pn[i]) continue;
+                    if (tn && ohlcv_bitmap_is_null(tn, i)) continue;
+                    if (pn && ohlcv_bitmap_is_null(pn, i)) continue;
                     int64_t t = ts[i];
                     if (check_win && (t < J->win_lo || t > J->win_hi)) continue;
                     int64_t p = px[i];
-                    int64_t q = (qt && !(qn && qn[i])) ? qt[i] : 0;
+                    int64_t q = (qt && !(qn && ohlcv_bitmap_is_null(qn, i))) ? qt[i] : 0;
                     ch->rows_seen++;
                     if (!has_cur) {
                         cur_b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);
@@ -683,6 +1369,7 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
                         cnt = 1;
                     } else {
                         OOO_I(q);
+                        if (restart_needed) break;
                     }
                 }
             }
@@ -704,39 +1391,78 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
                     qt = (const double *)sc->qt;
                 }
             }
-            OhlcvBarF *restrict dst = ch->bars_f;
 
-            /* Fast NaN pre-check: if any price/qty is NaN, fall into slow path for this block */
-            int has_nan = 0;
-            if (!slow_checks) {
-                for (int64_t i = 0; i < n; i++) {
-                    if (!(px[i] == px[i])) { has_nan = 1; break; }
-                }
-                if (!has_nan && qt) {
-                    for (int64_t i = 0; i < n; i++) {
-                        if (!(qt[i] == qt[i])) { has_nan = 1; break; }
+            if (direct_str_ids) {
+                const int32_t *restrict fids = direct_str_ids;
+                const int32_t tid = direct_str_tid;
+                int64_t matched = 0;
+                for (int64_t i = 0; i < n && rc == AURA_OK; i++) {
+                    if (fids[i] != tid) continue;
+                    double p = px[i];
+                    if (__builtin_expect(!(p == p), 0)) continue;
+                    int64_t t = ts[i];
+                    double q = 0.0;
+                    if (qt) { double qv = qt[i]; if (__builtin_expect(qv == qv, 1)) q = qv; }
+                    matched++;
+                    if (!has_cur) {
+                        cur_b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);
+                        op_ts = cl_ts = t;
+                        op_row = cl_row = row0 + i;
+                        op_f = hi_f = lo_f = cl_f = p;
+                        vol_f = q;
+                        cnt = 1;
+                        has_cur = 1;
+                    } else if (__builtin_expect(((uint64_t)t - (uint64_t)cur_b) < utf, 1)) {
+                        if (__builtin_expect(t >= cl_ts, 1)) {
+                            cl_ts = t; cl_row = row0 + i; cl_f = p;
+                        } else if (key_before(t, row0 + i, op_ts, op_row)) {
+                            op_ts = t; op_row = row0 + i; op_f = p;
+                        }
+                        hi_f = p > hi_f ? p : hi_f;
+                        lo_f = p < lo_f ? p : lo_f;
+                        vol_f += q;
+                        cnt++;
+                    } else if (__builtin_expect(t >= cur_b, 1)) {
+                        PUSH_F(vol_f);
+                        if (rc != AURA_OK) break;
+                        cur_b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);
+                        op_ts = cl_ts = t;
+                        op_row = cl_row = row0 + i;
+                        op_f = hi_f = lo_f = cl_f = p;
+                        vol_f = q;
+                        cnt = 1;
+                    } else {
+                        OOO_F(q);
+                        if (restart_needed) break;
                     }
                 }
-            }
-
-            if (!slow_checks && !has_nan) {
-                int64_t i = 0;
+                if (!restart_needed) ch->rows_seen += matched;
+            } else if (!slow_checks) {
+                /* Handle NaNs inline without two separate 65K-row pre-scans */
+                int64_t i = 0, skipped = 0;
                 if (!has_cur) {
-                    int64_t t = ts[0];
-                    cur_b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);
-                    op_ts = cl_ts = t;
-                    op_row = cl_row = row0;
-                    op_f = hi_f = lo_f = cl_f = px[0];
-                    vol_f = qt ? qt[0] : 0.0;
-                    cnt = 1;
-                    has_cur = 1;
-                    i = 1;
+                    while (i < n && !(px[i] == px[i])) { skipped++; i++; }
+                    if (i < n) {
+                        int64_t t = ts[i];
+                        double q0 = 0.0;
+                        if (qt) { double qv = qt[i]; if (__builtin_expect(qv == qv, 1)) q0 = qv; }
+                        cur_b = ohlcv_bucket_fast(t, base_ts, tf, fdiv);
+                        op_ts = cl_ts = t;
+                        op_row = cl_row = row0 + i;
+                        op_f = hi_f = lo_f = cl_f = px[i];
+                        vol_f = q0;
+                        cnt = 1;
+                        has_cur = 1;
+                        i++;
+                    }
                 }
-                ch->rows_seen += n;
                 if (qt) {
                     for (; i < n && rc == AURA_OK; i++) {
+                        double p = px[i];
+                        if (__builtin_expect(!(p == p), 0)) { skipped++; continue; }
                         int64_t t = ts[i];
-                        double p = px[i], q = qt[i];
+                        double q = qt[i];
+                        if (__builtin_expect(!(q == q), 0)) q = 0.0;
                         if (__builtin_expect(((uint64_t)t - (uint64_t)cur_b) < utf, 1)) {
                             if (__builtin_expect(t >= cl_ts, 1)) {
                                 cl_ts = t; cl_row = row0 + i; cl_f = p;
@@ -758,12 +1484,14 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
                             cnt = 1;
                         } else {
                             OOO_F(q);
+                            if (restart_needed) break;
                         }
                     }
                 } else {
                     for (; i < n && rc == AURA_OK; i++) {
-                        int64_t t = ts[i];
                         double p = px[i];
+                        if (__builtin_expect(!(p == p), 0)) { skipped++; continue; }
+                        int64_t t = ts[i];
                         if (__builtin_expect(((uint64_t)t - (uint64_t)cur_b) < utf, 1)) {
                             if (__builtin_expect(t >= cl_ts, 1)) {
                                 cl_ts = t; cl_row = row0 + i; cl_f = p;
@@ -783,20 +1511,22 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
                             cnt = 1;
                         } else {
                             OOO_F(0.0);
+                            if (restart_needed) break;
                         }
                     }
                 }
+                if (!restart_needed) ch->rows_seen += (n - skipped);
             } else {
                 for (int64_t i = 0; i < n && rc == AURA_OK; i++) {
                     if (rmask && !rmask[i]) continue;
-                    if (tn && tn[i]) continue;
-                    if (pn && pn[i]) continue;
+                    if (tn && ohlcv_bitmap_is_null(tn, i)) continue;
+                    if (pn && ohlcv_bitmap_is_null(pn, i)) continue;
                     double p = px[i];
                     if (!(p == p)) continue; /* NaN price */
                     int64_t t = ts[i];
                     if (check_win && (t < J->win_lo || t > J->win_hi)) continue;
                     double q = 0.0;
-                    if (qt && !(qn && qn[i])) {
+                    if (qt && !(qn && ohlcv_bitmap_is_null(qn, i))) {
                         double qv = qt[i];
                         if (qv == qv) q = qv;
                     }
@@ -830,29 +1560,55 @@ static int ohlcv_fold_chunk(OhlcvJob *J, int cidx, WorkerScratch *ws, OhlcvScrat
                         cnt = 1;
                     } else {
                         OOO_F(q);
+                        if (restart_needed) break;
                     }
                 }
             }
         }
+        if (rmask_owned) free(rmask);
+    }
+
+    if (restart_needed) {
+        chunk_pages_free(ch);
+        use_compact = 0;
+        goto restart_full;
+    }
+
+    if (rc == AURA_OK && has_cur) {
+        if (use_compact) {
+            ch->last_meta = (OhlcvEdgeMeta){op_ts, op_row, cl_ts, cl_row};
+            if (J->use_i64) { PUSH_I(vol_i); }
+            else            { PUSH_F(vol_f); }
+            if (rc == AURA_OK && apg) apg->len = p_idx;
+        } else {
+            if (J->use_i64) {
+                rc = chunk_ensure_i(ch, m + 1);
+                if (rc == AURA_OK)
+                    ch->bars_i[m++] = (OhlcvBarI){cur_b, op_ts, op_row, cl_ts, cl_row,
+                                                  op_i, hi_i, lo_i, cl_i, vol_i, cnt};
+            } else {
+                rc = chunk_ensure_f(ch, m + 1);
+                if (rc == AURA_OK)
+                    ch->bars_f[m++] = (OhlcvBarF){cur_b, op_ts, op_row, cl_ts, cl_row,
+                                                  op_f, hi_f, lo_f, cl_f, vol_f, cnt};
+            }
+        }
+    }
 #undef PUSH_I
 #undef OOO_I
 #undef PUSH_F
 #undef OOO_F
-        free(rmask);
+
+    free(ht.slots);
+    ht.slots = NULL;
+
+    if (rc == AURA_OK && !use_compact && m > 1) {
+        if (J->use_i64) ohlcv_heapsort_i(ch->bars_i, m);
+        else            ohlcv_heapsort_f(ch->bars_f, m);
     }
 
-    if (rc == AURA_OK && has_cur) {
-        if (J->use_i64) {
-            rc = chunk_ensure_i(ch, m + 1);
-            if (rc == AURA_OK)
-                ch->bars_i[m++] = (OhlcvBarI){cur_b, op_ts, op_row, cl_ts, cl_row, op_i, hi_i, lo_i, cl_i, vol_i, cnt};
-        } else {
-            rc = chunk_ensure_f(ch, m + 1);
-            if (rc == AURA_OK)
-                ch->bars_f[m++] = (OhlcvBarF){cur_b, op_ts, op_row, cl_ts, cl_row, op_f, hi_f, lo_f, cl_f, vol_f, cnt};
-        }
-    }
     ch->len = m;
+    ch->is_compact = use_compact;
     free(out_cols);
     return rc;
 }
@@ -871,6 +1627,12 @@ static void *ohlcv_fold_worker(void *arg) {
         if (__atomic_load_n(&J->rc, __ATOMIC_RELAXED) != 0) break;
         int64_t c = __atomic_fetch_add(&J->next_chunk, 1, __ATOMIC_RELAXED);
         if (c >= J->nchunks) break;
+        if (J->force_full && (J->chunks[c].len == 0 || !J->chunks[c].is_compact)) continue;
+        if (J->force_full) {
+            chunk_pages_free(&J->chunks[c]);
+            J->chunks[c].len = 0;
+            J->chunks[c].is_compact = 0;
+        }
         int rc = ohlcv_fold_chunk(J, (int)c, ws, &sc);
         if (rc != AURA_OK) {
             int z = 0;
@@ -883,7 +1645,168 @@ static void *ohlcv_fold_worker(void *arg) {
     return NULL;
 }
 
-/* Parallel scatter of stitched chunks into the 7 columnar output arrays */
+/* ---- Boundary bar helpers (support merging any combination of compact and full chunks) ------------------ */
+static inline int64_t chunk_first_ts(const OhlcvChunk *ch, int use_i64) {
+    if (ch->is_compact) return ((const int64_t *)ch->pages[0].slab)[0];
+    return use_i64 ? ch->bars_i[0].ts : ch->bars_f[0].ts;
+}
+
+static inline int64_t chunk_last_ts(const OhlcvChunk *ch, int use_i64) {
+    if (ch->is_compact) {
+        const OhlcvPage *pg = &ch->pages[ch->npages - 1];
+        return ((const int64_t *)pg->slab)[pg->len - 1];
+    }
+    return use_i64 ? ch->bars_i[ch->len - 1].ts : ch->bars_f[ch->len - 1].ts;
+}
+
+static OhlcvBarI chunk_read_bar_i(const OhlcvChunk *ch, int is_last) {
+    if (!ch->is_compact) return is_last ? ch->bars_i[ch->len - 1] : ch->bars_i[0];
+    const OhlcvPage *pg = is_last ? &ch->pages[ch->npages - 1] : &ch->pages[0];
+    const size_t idx = is_last ? pg->len - 1 : 0;
+    const size_t cap = pg->cap;
+    const int64_t *sb = (const int64_t *)pg->slab;
+    const OhlcvEdgeMeta em = is_last ? ch->last_meta : ch->first_meta;
+    i128 vol = pg->vol_hi ? ohlcv_i128_join(sb[5 * cap + idx], pg->vol_hi[idx]) : (i128)sb[5 * cap + idx];
+    return (OhlcvBarI){
+        sb[0 * cap + idx],
+        em.open_ts, em.open_row, em.close_ts, em.close_row,
+        sb[1 * cap + idx], sb[2 * cap + idx], sb[3 * cap + idx], sb[4 * cap + idx],
+        vol, sb[6 * cap + idx]
+    };
+}
+
+static int chunk_write_last_bar_i(OhlcvChunk *ch, const OhlcvBarI *b) {
+    if (!ch->is_compact) {
+        ch->bars_i[ch->len - 1] = *b;
+        return AURA_OK;
+    }
+    OhlcvPage *pg = &ch->pages[ch->npages - 1];
+    const size_t idx = pg->len - 1;
+    const size_t cap = pg->cap;
+    int64_t *sb = (int64_t *)pg->slab;
+    sb[0 * cap + idx] = b->ts;
+    sb[1 * cap + idx] = b->open;
+    sb[2 * cap + idx] = b->high;
+    sb[3 * cap + idx] = b->low;
+    sb[4 * cap + idx] = b->close;
+    sb[5 * cap + idx] = ohlcv_i128_lo(b->volume);
+    sb[6 * cap + idx] = b->count;
+    if (pg->vol_hi || b->volume < (i128)INT64_MIN || b->volume > (i128)INT64_MAX) {
+        int rc = page_ensure_vol_hi(pg, pg->len);
+        if (rc != AURA_OK) return rc;
+        pg->vol_hi[idx] = ohlcv_i128_hi(b->volume);
+    }
+    ch->last_meta = (OhlcvEdgeMeta){b->open_ts, b->open_row, b->close_ts, b->close_row};
+    return AURA_OK;
+}
+
+static OhlcvBarF chunk_read_bar_f(const OhlcvChunk *ch, int is_last) {
+    if (!ch->is_compact) return is_last ? ch->bars_f[ch->len - 1] : ch->bars_f[0];
+    const OhlcvPage *pg = is_last ? &ch->pages[ch->npages - 1] : &ch->pages[0];
+    const size_t idx = is_last ? pg->len - 1 : 0;
+    const size_t cap = pg->cap;
+    const int64_t *sb = (const int64_t *)pg->slab;
+    const double *db = (const double *)pg->slab;
+    const OhlcvEdgeMeta em = is_last ? ch->last_meta : ch->first_meta;
+    return (OhlcvBarF){
+        sb[0 * cap + idx],
+        em.open_ts, em.open_row, em.close_ts, em.close_row,
+        db[1 * cap + idx], db[2 * cap + idx], db[3 * cap + idx], db[4 * cap + idx],
+        db[5 * cap + idx], sb[6 * cap + idx]
+    };
+}
+
+static void chunk_write_last_bar_f(OhlcvChunk *ch, const OhlcvBarF *b) {
+    if (!ch->is_compact) {
+        ch->bars_f[ch->len - 1] = *b;
+        return;
+    }
+    OhlcvPage *pg = &ch->pages[ch->npages - 1];
+    const size_t idx = pg->len - 1;
+    const size_t cap = pg->cap;
+    int64_t *sb = (int64_t *)pg->slab;
+    double *db = (double *)pg->slab;
+    sb[0 * cap + idx] = b->ts;
+    db[1 * cap + idx] = b->open;
+    db[2 * cap + idx] = b->high;
+    db[3 * cap + idx] = b->low;
+    db[4 * cap + idx] = b->close;
+    db[5 * cap + idx] = b->volume;
+    sb[6 * cap + idx] = b->count;
+    ch->last_meta = (OhlcvEdgeMeta){b->open_ts, b->open_row, b->close_ts, b->close_row};
+}
+
+/* ---- Parallel emit/scatter into the 7 columnar output arrays -------------------------------------------- */
+static void ohlcv_emit_compact_chunk(OhlcvJob *J, const OhlcvChunk *ch) {
+    size_t out_pos = ch->dst_off;
+    const uint8_t px_sc = J->px_scale <= 18 ? J->px_scale : 0;
+    const uint8_t qt_sc = J->qt_scale <= 18 ? J->qt_scale : 0;
+    const double qp = P10D[qt_sc];
+
+    for (size_t p = 0; p < ch->npages; p++) {
+        const OhlcvPage *pg = &ch->pages[p];
+        const size_t start = (p == 0) ? ch->src_start : 0;
+        if (start >= pg->len) continue;
+        const size_t cnt = pg->len - start;
+        const size_t cap = pg->cap;
+        const int64_t *sb = (const int64_t *)pg->slab;
+
+        memcpy(J->out_ts + out_pos, sb + 0 * cap + start, cnt * sizeof(int64_t));
+        memcpy(J->out_cnt + out_pos, sb + 6 * cap + start, cnt * sizeof(int64_t));
+
+        if (J->use_i64) {
+            if (J->out_is_ticks) {
+                memcpy((int64_t *)J->out_o + out_pos, sb + 1 * cap + start, cnt * sizeof(int64_t));
+                memcpy((int64_t *)J->out_h + out_pos, sb + 2 * cap + start, cnt * sizeof(int64_t));
+                memcpy((int64_t *)J->out_l + out_pos, sb + 3 * cap + start, cnt * sizeof(int64_t));
+                memcpy((int64_t *)J->out_c + out_pos, sb + 4 * cap + start, cnt * sizeof(int64_t));
+                if (!pg->vol_hi) {
+                    memcpy((int64_t *)J->out_v + out_pos, sb + 5 * cap + start, cnt * sizeof(int64_t));
+                } else {
+                    int64_t *restrict ov = (int64_t *)J->out_v + out_pos;
+                    const int64_t *vlo = sb + 5 * cap + start;
+                    const int64_t *vhi = pg->vol_hi + start;
+                    for (size_t i = 0; i < cnt; i++) {
+                        i128 v = ohlcv_i128_join(vlo[i], vhi[i]);
+                        if (v < (i128)INT64_MIN || v > (i128)INT64_MAX) {
+                            int z = 0;
+                            __atomic_compare_exchange_n(&J->rc, &z, AURA_ERR_OVERFLOW, 0,
+                                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                            return;
+                        }
+                        ov[i] = (int64_t)v;
+                    }
+                }
+            } else {
+                ohlcv_ticks_to_f64(sb + 1 * cap + start, (int64_t)cnt, px_sc, (double *)J->out_o + out_pos);
+                ohlcv_ticks_to_f64(sb + 2 * cap + start, (int64_t)cnt, px_sc, (double *)J->out_h + out_pos);
+                ohlcv_ticks_to_f64(sb + 3 * cap + start, (int64_t)cnt, px_sc, (double *)J->out_l + out_pos);
+                ohlcv_ticks_to_f64(sb + 4 * cap + start, (int64_t)cnt, px_sc, (double *)J->out_c + out_pos);
+                if (!pg->vol_hi) {
+                    ohlcv_ticks_to_f64(sb + 5 * cap + start, (int64_t)cnt, qt_sc, (double *)J->out_v + out_pos);
+                } else {
+                    double *restrict ov = (double *)J->out_v + out_pos;
+                    const int64_t *vlo = sb + 5 * cap + start;
+                    const int64_t *vhi = pg->vol_hi + start;
+                    if (qt_sc == 0) {
+                        for (size_t i = 0; i < cnt; i++) ov[i] = (double)ohlcv_i128_join(vlo[i], vhi[i]);
+                    } else {
+                        for (size_t i = 0; i < cnt; i++) ov[i] = (double)ohlcv_i128_join(vlo[i], vhi[i]) / qp;
+                    }
+                }
+            }
+        } else {
+            const double *db = (const double *)pg->slab;
+            memcpy((double *)J->out_o + out_pos, db + 1 * cap + start, cnt * sizeof(double));
+            memcpy((double *)J->out_h + out_pos, db + 2 * cap + start, cnt * sizeof(double));
+            memcpy((double *)J->out_l + out_pos, db + 3 * cap + start, cnt * sizeof(double));
+            memcpy((double *)J->out_c + out_pos, db + 4 * cap + start, cnt * sizeof(double));
+            memcpy((double *)J->out_v + out_pos, db + 5 * cap + start, cnt * sizeof(double));
+        }
+        out_pos += cnt;
+    }
+}
+
 static void ohlcv_scatter_slice_i(OhlcvJob *J, const OhlcvBarI *src, size_t off, size_t len) {
     int64_t *restrict ots = J->out_ts + off;
     int64_t *restrict ocnt = J->out_cnt + off;
@@ -914,27 +1837,37 @@ static void ohlcv_scatter_slice_i(OhlcvJob *J, const OhlcvBarI *src, size_t off,
         double *restrict ol = (double *)J->out_l + off;
         double *restrict oc = (double *)J->out_c + off;
         double *restrict ov = (double *)J->out_v + off;
-        const double pp = P10D[J->px_scale <= 18 ? J->px_scale : 0];
-        const double qp = P10D[J->qt_scale <= 18 ? J->qt_scale : 0];
-        if (J->px_scale == 0 && J->qt_scale == 0) {
-            for (size_t i = 0; i < len; i++) {
-                ots[i]  = src[i].ts;
-                oo[i]   = (double)src[i].open;
-                oh[i]   = (double)src[i].high;
-                ol[i]   = (double)src[i].low;
-                oc[i]   = (double)src[i].close;
-                ov[i]   = (double)src[i].volume;
-                ocnt[i] = src[i].count;
+        const uint8_t px_sc = J->px_scale <= 18 ? J->px_scale : 0;
+        const uint8_t qt_sc = J->qt_scale <= 18 ? J->qt_scale : 0;
+        const double qp = P10D[qt_sc];
+        /* Strip-transpose into stack buffers so Markstein FMA vectorizes cleanly even for OOO slices */
+        enum { STRIP = 256 };
+        int64_t to[STRIP], th[STRIP], tl[STRIP], tc[STRIP], tv[STRIP];
+        for (size_t base = 0; base < len; base += STRIP) {
+            size_t m = len - base < STRIP ? len - base : STRIP;
+            int v_wide = 0;
+            for (size_t i = 0; i < m; i++) {
+                const OhlcvBarI *b = &src[base + i];
+                ots[base + i]  = b->ts;
+                ocnt[base + i] = b->count;
+                to[i] = b->open;
+                th[i] = b->high;
+                tl[i] = b->low;
+                tc[i] = b->close;
+                i128 v = b->volume;
+                if (v < (i128)INT64_MIN || v > (i128)INT64_MAX) v_wide = 1;
+                tv[i] = (int64_t)v;
             }
-        } else {
-            for (size_t i = 0; i < len; i++) {
-                ots[i]  = src[i].ts;
-                oo[i]   = (double)src[i].open / pp;
-                oh[i]   = (double)src[i].high / pp;
-                ol[i]   = (double)src[i].low / pp;
-                oc[i]   = (double)src[i].close / pp;
-                ov[i]   = (double)src[i].volume / qp;
-                ocnt[i] = src[i].count;
+            ohlcv_ticks_to_f64(to, (int64_t)m, px_sc, oo + base);
+            ohlcv_ticks_to_f64(th, (int64_t)m, px_sc, oh + base);
+            ohlcv_ticks_to_f64(tl, (int64_t)m, px_sc, ol + base);
+            ohlcv_ticks_to_f64(tc, (int64_t)m, px_sc, oc + base);
+            if (!v_wide) {
+                ohlcv_ticks_to_f64(tv, (int64_t)m, qt_sc, ov + base);
+            } else if (qt_sc == 0) {
+                for (size_t i = 0; i < m; i++) ov[base + i] = (double)src[base + i].volume;
+            } else {
+                for (size_t i = 0; i < m; i++) ov[base + i] = (double)src[base + i].volume / qp;
             }
         }
     }
@@ -967,8 +1900,9 @@ static void *ohlcv_scatter_worker(void *arg) {
         if (c >= J->nchunks) break;
         const OhlcvChunk *ch = &J->chunks[c];
         if (ch->copy_len == 0) continue;
-        if (J->use_i64) ohlcv_scatter_slice_i(J, ch->bars_i + ch->src_start, ch->dst_off, ch->copy_len);
-        else            ohlcv_scatter_slice_f(J, ch->bars_f + ch->src_start, ch->dst_off, ch->copy_len);
+        if (ch->is_compact) ohlcv_emit_compact_chunk(J, ch);
+        else if (J->use_i64) ohlcv_scatter_slice_i(J, ch->bars_i + ch->src_start, ch->dst_off, ch->copy_len);
+        else                 ohlcv_scatter_slice_f(J, ch->bars_f + ch->src_start, ch->dst_off, ch->copy_len);
     }
     return NULL;
 }
@@ -1000,6 +1934,92 @@ static int ohlcv_alloc_arrays(OhlcvOwned *ow, size_t nbars) {
     ow->pub.volume = (void    *)(slab + col_bytes * 5);
     ow->pub.count  = (int64_t *)(slab + col_bytes * 6);
     return AURA_OK;
+}
+
+static int ohlcv_logical_is_int_like(uint8_t t) {
+    switch (t) {
+    case AURA_T_INT8: case AURA_T_INT16: case AURA_T_INT32: case AURA_T_INT64:
+    case AURA_T_UINT8: case AURA_T_UINT16: case AURA_T_UINT32: case AURA_T_UINT64:
+    case AURA_T_DATE32: case AURA_T_DATE64: case AURA_T_TIME32: case AURA_T_TIME64:
+    case AURA_T_TIMESTAMP: case AURA_T_DURATION:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Compile RowFilter predicates into single-decode inline form when every predicate is over a stored parent-axis
+   STR/BOOL/int column; also detects O(1) unsatisfiable predicates (*empty_out = 1) and drops constant-dict
+   100%-matching predicates. */
+static void ohlcv_plan_inline_flt(const AuraFile *f, const RowFilter *flt, OhlcvJob *J, int *empty_out) {
+    *empty_out = 0;
+    J->inline_flt = 0;
+    J->nfltc = 0;
+    J->nfltp = 0;
+    if (!flt || flt->np == 0) {
+        J->inline_flt = 1;
+        return;
+    }
+    const AuraSchema *s = &f->schema;
+    /* 1. O(1) unsatisfiable predicate short-circuit */
+    for (uint32_t k = 0; k < flt->np; k++) {
+        const FPred *P = &flt->p[k];
+        if (P->want_null) continue;
+        if (P->cmp == FV_BYTES && P->lut && P->nmatch == 0) { *empty_out = 1; return; }
+        if ((P->cmp == FV_I64 || P->cmp == FV_U64) && P->n == 0) { *empty_out = 1; return; }
+        if (P->cmp == FV_BOOL && !P->want_true && !P->want_false) { *empty_out = 1; return; }
+    }
+    if (flt->np > OHLCV_MAX_INLINE_FLT) return;
+
+    for (uint32_t k = 0; k < flt->np; k++) {
+        const FPred *P = &flt->p[k];
+        if (P->col >= s->num_columns) { J->nfltc = J->nfltp = 0; return; }
+        const AuraColumn *c = &s->columns[P->col];
+        if (c->axis != 0 || c->text_form || (c->column_flags & AURA_COL_EXCEPTIONS) || col_has_places(c)) {
+            J->nfltc = J->nfltp = 0;
+            return;
+        }
+        int ok = 0;
+        if (c->phys_kind == AURA_KIND_STR && P->cmp == FV_BYTES && P->lut != NULL) ok = 1;
+        else if (c->phys_kind == AURA_KIND_BOOL && P->cmp == FV_BOOL) ok = 1;
+        else if (c->phys_kind == AURA_KIND_INT64 && c->scale == 0 &&
+                 (P->cmp == FV_I64 || P->cmp == FV_U64) && ohlcv_logical_is_int_like(c->logical.type)) ok = 1;
+        if (!ok) { J->nfltc = J->nfltp = 0; return; }
+
+        /* Drop 100%-matching constant-dictionary predicate (single entry, non-nullable) */
+        if (c->phys_kind == AURA_KIND_STR && !(c->column_flags & AURA_COL_NULLABLE) &&
+            P->nlut == 1 && P->nmatch == 1)
+            continue;
+
+        /* Check reuse against ts/px/qt */
+        int8_t reuse = -1;
+        if (P->col == J->col_ts) reuse = 0;
+        else if (P->col == J->col_px) {
+            if (!J->use_i64) { J->nfltc = J->nfltp = 0; return; }
+            reuse = 1;
+        } else if (J->has_qty && P->col == J->col_qt) {
+            if (!J->use_i64) { J->nfltc = J->nfltp = 0; return; }
+            reuse = J->px_eq_qt ? 1 : 2;
+        }
+
+        int ucol = -1;
+        for (int u = 0; u < J->nfltc; u++) {
+            if (J->fltc[u].col == P->col) { ucol = u; break; }
+        }
+        if (ucol < 0) {
+            ucol = J->nfltc++;
+            J->fltc[ucol].col = P->col;
+            J->fltc[ucol].reuse = reuse;
+            J->fltc[ucol].phys_kind = c->phys_kind;
+            J->fltc[ucol].nullable = (c->column_flags & AURA_COL_NULLABLE) != 0;
+        }
+        OhlcvFltPred *op = &J->fltp[J->nfltp++];
+        op->fp = P;
+        op->ucol = ucol;
+        op->single_str = (c->phys_kind == AURA_KIND_STR && P->nmatch == 1 && !P->want_null && P->match_ids != NULL);
+        op->single_id = op->single_str ? (int32_t)P->match_ids[0] : 0;
+    }
+    J->inline_flt = 1;
 }
 
 int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) {
@@ -1143,6 +2163,21 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
         rc = filter_open(f, &ro, &flt);
         if (rc != AURA_OK) return rc;
         filter_set_nthreads(flt, 1);
+        if (flt->np == 0) { filter_free(flt); flt = NULL; }
+    }
+
+    OhlcvJob J;
+    memset(&J, 0, sizeof J);
+    J.col_ts   = col_ts;
+    J.col_px   = col_px;
+    J.col_qt   = col_qt;
+    J.has_qty  = has_qty;
+    J.px_eq_qt = px_eq_qt;
+    J.use_i64  = use_i64;
+    if (flt) {
+        int flt_empty = 0;
+        ohlcv_plan_inline_flt(f, flt, &J, &flt_empty);
+        if (flt_empty) empty_win = 1;
     }
 
     /* 5. Collect surviving blocks using block directory time ranges & Format 1.2 key_stats */
@@ -1212,6 +2247,9 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
     mask_set(&want_mask, col_ts);
     mask_set(&want_mask, col_px);
     if (has_qty) mask_set(&want_mask, col_qt);
+    if (J.inline_flt) {
+        for (int u = 0; u < J.nfltc; u++) mask_set(&want_mask, J.fltc[u].col);
+    }
     aura_file_deps_mask(f, &want_mask, &exec_mask);
 
     OhlcvChunk *chunks = (OhlcvChunk *)calloc((size_t)nt, sizeof(OhlcvChunk));
@@ -1219,23 +2257,16 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
 
     int64_t base_ts = (min_ts < INT64_MAX) ? ohlcv_floor_bucket(min_ts, tf) : 0;
 
-    OhlcvJob J;
-    memset(&J, 0, sizeof J);
     J.f            = f;
     J.want_mask    = want_mask;
     J.exec_mask    = exec_mask;
-    J.col_ts       = col_ts;
-    J.col_px       = col_px;
-    J.col_qt       = col_qt;
-    J.has_qty      = has_qty;
-    J.px_eq_qt     = px_eq_qt;
     J.px_kind      = px_kind;
     J.qt_kind      = qt_kind;
     J.px_scale     = px_scale;
     J.qt_scale     = qt_scale;
-    J.use_i64      = use_i64;
     J.out_is_ticks = out_is_ticks;
     J.verify_crc   = opt->verify_crc;
+    J.force_full   = 0;
     J.tf           = tf;
     J.base_ts      = base_ts;
     J.fdiv         = ohlcv_fastdiv_init((uint64_t)tf);
@@ -1250,7 +2281,8 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
     J.chunks       = chunks;
 
     /* 7. Phase 0: Parallel decode + fold across contiguous block ranges */
-    run_pool_job(ohlcv_fold_worker, &J, nt, nt);
+    if (nt == 1) ohlcv_fold_worker(&J);
+    else         run_pool_job(ohlcv_fold_worker, &J, nt, nt);
     rc = J.rc;
 
     if (rc == AURA_OK) {
@@ -1260,12 +2292,14 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
         int have_prev = 0;
         int64_t total_rows = 0;
         size_t sum_bars = 0;
+        int any_compact = 0;
         for (int c = 0; c < nt; c++) {
             total_rows += chunks[c].rows_seen;
             sum_bars += chunks[c].len;
             if (chunks[c].len == 0) continue;
-            int64_t first_ts = use_i64 ? chunks[c].bars_i[0].ts : chunks[c].bars_f[0].ts;
-            int64_t last_ts  = use_i64 ? chunks[c].bars_i[chunks[c].len - 1].ts : chunks[c].bars_f[chunks[c].len - 1].ts;
+            if (chunks[c].is_compact) any_compact = 1;
+            int64_t first_ts = chunk_first_ts(&chunks[c], use_i64);
+            int64_t last_ts  = chunk_last_ts(&chunks[c], use_i64);
             if (have_prev && first_ts < prev_last_ts) ordered = 0;
             prev_last_ts = last_ts;
             have_prev = 1;
@@ -1275,27 +2309,27 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
         if (sum_bars == 0) {
             /* 0 valid rows after filtering/nulls */
         } else if (ordered) {
-            /* Fast O(T) boundary merge + parallel columnar scatter */
+            /* Fast O(T) boundary merge + parallel columnar emit */
             size_t total_bars = 0;
             int prev_c = -1;
-            for (int c = 0; c < nt; c++) {
+            for (int c = 0; c < nt && rc == AURA_OK; c++) {
                 OhlcvChunk *ch = &chunks[c];
                 ch->src_start = 0;
                 if (ch->len == 0) { ch->dst_off = total_bars; ch->copy_len = 0; continue; }
                 if (prev_c >= 0) {
                     OhlcvChunk *pch = &chunks[prev_c];
-                    if (use_i64) {
-                        OhlcvBarI *pb = &pch->bars_i[pch->len - 1];
-                        OhlcvBarI *cb = &ch->bars_i[0];
-                        if (cb->ts == pb->ts) {
-                            merge_bar_i(pb, cb);
+                    if (chunk_first_ts(ch, use_i64) == chunk_last_ts(pch, use_i64)) {
+                        if (use_i64) {
+                            OhlcvBarI pb = chunk_read_bar_i(pch, 1);
+                            OhlcvBarI cb = chunk_read_bar_i(ch, 0);
+                            merge_bar_i(&pb, &cb);
+                            rc = chunk_write_last_bar_i(pch, &pb);
                             ch->src_start = 1;
-                        }
-                    } else {
-                        OhlcvBarF *pb = &pch->bars_f[pch->len - 1];
-                        OhlcvBarF *cb = &ch->bars_f[0];
-                        if (cb->ts == pb->ts) {
-                            merge_bar_f(pb, cb);
+                        } else {
+                            OhlcvBarF pb = chunk_read_bar_f(pch, 1);
+                            OhlcvBarF cb = chunk_read_bar_f(ch, 0);
+                            merge_bar_f(&pb, &cb);
+                            chunk_write_last_bar_f(pch, &pb);
                             ch->src_start = 1;
                         }
                     }
@@ -1306,7 +2340,7 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
                 if (ch->copy_len > 0) prev_c = c;
             }
 
-            rc = ohlcv_alloc_arrays(ow, total_bars);
+            if (rc == AURA_OK) rc = ohlcv_alloc_arrays(ow, total_bars);
             if (rc == AURA_OK) {
                 ow->pub.bars = (int64_t)total_bars;
                 J.out_ts  = ow->pub.ts;
@@ -1323,8 +2357,21 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
                 rc = J.rc;
             }
         } else {
-            /* General path for globally out-of-order / shuffled blocks: sort & merge by ts */
-            if (use_i64) {
+            /* Globally overlapping chunks: if any chunk stayed compact, re-fold it with full open/close metadata
+               so exact (ts, row_idx) tie-breaking holds for interior overlapping bars too. */
+            if (any_compact) {
+                J.force_full = 1;
+                J.next_chunk = 0;
+                J.rc = AURA_OK;
+                if (nt == 1) ohlcv_fold_worker(&J);
+                else         run_pool_job(ohlcv_fold_worker, &J, nt, nt);
+                rc = J.rc;
+                if (rc == AURA_OK) {
+                    sum_bars = 0;
+                    for (int c = 0; c < nt; c++) sum_bars += chunks[c].len;
+                }
+            }
+            if (rc == AURA_OK && use_i64) {
                 OhlcvBarI *all = (OhlcvBarI *)malloc(sum_bars * sizeof(OhlcvBarI));
                 if (!all) rc = AURA_ERR_NOMEM;
                 else {
@@ -1335,7 +2382,7 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
                             pos += chunks[c].len;
                         }
                     }
-                    qsort(all, pos, sizeof(OhlcvBarI), cmp_bar_i_ts);
+                    ohlcv_heapsort_i(all, pos);
                     size_t m = 0;
                     for (size_t i = 0; i < pos; i++) {
                         if (m > 0 && all[m - 1].ts == all[i].ts) merge_bar_i(&all[m - 1], &all[i]);
@@ -1352,7 +2399,7 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
                     }
                     free(all);
                 }
-            } else {
+            } else if (rc == AURA_OK) {
                 OhlcvBarF *all = (OhlcvBarF *)malloc(sum_bars * sizeof(OhlcvBarF));
                 if (!all) rc = AURA_ERR_NOMEM;
                 else {
@@ -1363,7 +2410,7 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
                             pos += chunks[c].len;
                         }
                     }
-                    qsort(all, pos, sizeof(OhlcvBarF), cmp_bar_f_ts);
+                    ohlcv_heapsort_f(all, pos);
                     size_t m = 0;
                     for (size_t i = 0; i < pos; i++) {
                         if (m > 0 && all[m - 1].ts == all[i].ts) merge_bar_f(&all[m - 1], &all[i]);
@@ -1385,6 +2432,7 @@ int aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out) 
     }
 
     for (int c = 0; c < nt; c++) {
+        chunk_pages_free(&chunks[c]);
         free(chunks[c].bars_i);
         free(chunks[c].bars_f);
     }
