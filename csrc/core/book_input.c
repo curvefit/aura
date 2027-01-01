@@ -765,16 +765,10 @@ static int book_rank_cmp(const void *a, const void *b) {
     return (x->v > y->v) - (x->v < y->v);
 }
 
-/* The book of rows [0, ns) with side classes cls (bid_class: the class whose prices are lower), prices from column px
-   and quantities from column qt (a level rests while its quantity is above 0): after every row where both sides rest,
-   is the best bid below the best ask? 1 when it is after more than half of them. A price or a quantity column taken
-   for the other one, or a column that is neither, leaves the sides crossed (levels that never go, prices that are not
-   prices). */
-static int book_uncrossed(const TypedIn *t, const uint8_t *cls, int bid_class, uint32_t px, uint32_t qt, int64_t ns) {
+/* Rank the prices of column px over rows [0, ns) once so book_uncrossed_ranked can test every candidate qty column
+   without re-sorting ns prices per q. Returns R (number of distinct prices), or 0 on error. */
+static int64_t book_rank_prices(const TypedIn *t, uint32_t px, int64_t ns, BookRank *rk, int64_t *lvl) {
     if (ns <= 0) return 0;
-    BookRank *rk = (BookRank *)malloc(sizeof(BookRank) * (size_t)ns);
-    int64_t *lvl = (int64_t *)malloc(sizeof(int64_t) * (size_t)ns);
-    if (!rk || !lvl) { free(rk); free(lvl); return 0; }
     for (int64_t r = 0; r < ns; r++) { rk[r].v = st_double(t, px, r); rk[r].r = r; }
     qsort(rk, (size_t)ns, sizeof *rk, book_rank_cmp);
     int64_t R = 0;
@@ -782,11 +776,19 @@ static int book_uncrossed(const TypedIn *t, const uint8_t *cls, int bid_class, u
         if (k && rk[k].v != rk[k - 1].v) R++;
         lvl[rk[k].r] = R;
     }
-    R++;
+    return R + 1;
+}
+
+/* The book of rows [0, ns) with side classes cls (bid_class: the class whose prices are lower), pre-ranked prices
+   lvl[0..ns) in [0, R) and quantities from column qt (a level rests while its quantity is above 0): after every row
+   where both sides rest, is the best bid below the best ask? 1 when it is after more than half of them. */
+static int book_uncrossed_ranked(const TypedIn *t, const uint8_t *cls, int bid_class, const int64_t *lvl, int64_t R,
+                                 uint32_t qt, int64_t ns, uint64_t *rest[2]) {
+    if (ns <= 0 || R <= 0) return 0;
     const int64_t W = (R + 63) / 64;
-    uint64_t *rest[2] = {(uint64_t *)calloc((size_t)W, 8), (uint64_t *)calloc((size_t)W, 8)};
+    memset(rest[0], 0, (size_t)W * 8);
+    memset(rest[1], 0, (size_t)W * 8);
     int64_t best[2] = {-1, -1}, both = 0, ok = 0; /* best bid: the highest resting level; best ask: the lowest */
-    if (!rest[0] || !rest[1]) { free(rk); free(lvl); free(rest[0]); free(rest[1]); return 0; }
     for (int64_t r = 0; r < ns; r++) {
         const int g = cls[r] != bid_class; /* 0 bid, 1 ask */
         const int64_t k = lvl[r];
@@ -815,7 +817,6 @@ static int book_uncrossed(const TypedIn *t, const uint8_t *cls, int bid_class, u
         }
         if (best[0] >= 0 && best[1] >= 0) { both++; ok += best[0] < best[1]; }
     }
-    free(rk); free(lvl); free(rest[0]); free(rest[1]);
     return both > 0 && 2 * ok > both;
 }
 
@@ -849,6 +850,11 @@ static int guess_book(TypedIn *t, int64_t n, int32_t ts, const uint8_t *numc, in
     const int st_s = *side >= 0, st_p = *px >= 0, st_q = *qt >= 0;
     uint8_t *cls = (uint8_t *)malloc((size_t)(ns ? ns : 1)), *cand = (uint8_t *)calloc(t->n, 1),
             *two = (uint8_t *)calloc(t->n, 1), *qok = (uint8_t *)calloc(t->n, 1);
+    BookRank *rk = NULL;
+    int64_t *lvl = NULL;
+    uint64_t *rest[2] = {NULL, NULL};
+    int64_t rest_wcap = 0, ranked_R = 0;
+    int32_t ranked_p = -1;
     int32_t ps[BOOK_PICKS][3];
     int pd[BOOK_PICKS], np = 0, found = 0;
     msg[0] = 0;
@@ -872,7 +878,25 @@ static int guess_book(TypedIn *t, int64_t n, int32_t ts, const uint8_t *numc, in
             if (!d) continue;
             for (uint32_t q = 0; q < t->n; q++) {
                 if (q == s || q == p || (st_q && (int32_t)q != *qt) || (!st_q && !qok[q])) continue;
-                if (!book_uncrossed(t, cls, d > 0 ? 0 : 1, p, q, ns)) continue;
+                if (ns <= 0) continue;
+                if (ranked_p != (int32_t)p) {
+                    if (!rk) rk = (BookRank *)malloc(sizeof(BookRank) * (size_t)ns);
+                    if (!lvl) lvl = (int64_t *)malloc(sizeof(int64_t) * (size_t)ns);
+                    if (!rk || !lvl) { snprintf(msg, mcap, "out of memory"); goto out; }
+                    ranked_R = book_rank_prices(t, p, ns, rk, lvl);
+                    ranked_p = (int32_t)p;
+                    const int64_t W = (ranked_R + 63) / 64;
+                    if (W > rest_wcap) {
+                        uint64_t *r0 = (uint64_t *)realloc(rest[0], (size_t)W * 8);
+                        if (!r0) { snprintf(msg, mcap, "out of memory"); goto out; }
+                        rest[0] = r0;
+                        uint64_t *r1 = (uint64_t *)realloc(rest[1], (size_t)W * 8);
+                        if (!r1) { snprintf(msg, mcap, "out of memory"); goto out; }
+                        rest[1] = r1;
+                        rest_wcap = W;
+                    }
+                }
+                if (!book_uncrossed_ranked(t, cls, d > 0 ? 0 : 1, lvl, ranked_R, q, ns, rest)) continue;
                 if (np < BOOK_PICKS) { ps[np][0] = (int32_t)s; ps[np][1] = (int32_t)p; ps[np][2] = (int32_t)q; pd[np] = d; }
                 np++;
             }
@@ -971,6 +995,7 @@ static int guess_book(TypedIn *t, int64_t n, int32_t ts, const uint8_t *numc, in
     }
 out:
     free(cls); free(cand); free(two); free(qok);
+    free(rk); free(lvl); free(rest[0]); free(rest[1]);
     return found;
 }
 

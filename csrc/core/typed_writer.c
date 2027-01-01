@@ -1314,25 +1314,65 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
     const AuraLogical *ty = &t->types[i];
     const TStage *s = &t->st[i];
     TPlan *p = &t->plan[i];
-    int f32 = ty->type == AURA_T_FLOAT32;
-    double  *x    = (double *)malloc(sizeof(double) * (size_t)(n > 0 ? n : 1));
-    uint8_t *skip = (uint8_t *)malloc((size_t)(n > 0 ? n : 1));
-    int64_t *a1   = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n > 0 ? n : 1));
-    int64_t *a2   = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n > 0 ? n : 1));
-    if (!x || !skip || !a1 || !a2) { free(x); free(skip); free(a1); free(a2); return AURA_ERR_NOMEM; }
-    for (int64_t r = 0; r < n; r++) {
-        int nul = s->nulls && s->nulls[r];
+    const int f32 = ty->type == AURA_T_FLOAT32;
+    double  *x_own = NULL;
+    float   *f_own = NULL;
+    uint8_t *skip  = NULL;
+    double  *xd    = NULL;
+    int64_t *a2    = NULL;
+    const double *x = NULL;
+    const float  *f = NULL;
+
+    if (n > 0) {
         if (f32) {
-            uint32_t b;
-            memcpy(&b, s->data + 4 * r, 4);
-            x[r] = f32_widen(b);
-            skip[r] = (uint8_t)(nul || f32_is_nan(b));
+            if (((uintptr_t)s->data & 3u) == 0) {
+                f = (const float *)s->data;
+            } else {
+                f_own = (float *)malloc(sizeof(float) * (size_t)n);
+                if (!f_own) return AURA_ERR_NOMEM;
+                memcpy(f_own, s->data, sizeof(float) * (size_t)n);
+                f = f_own;
+            }
+            for (int64_t r = 0; r < n; r++) {
+                if (s->nulls && s->nulls[r]) continue;
+                uint32_t b;
+                memcpy(&b, s->data + 4 * (size_t)r, 4);
+                if (f32_is_nan(b)) { p->has_nan = 1; break; }
+            }
+            if (s->nulls || p->has_nan) {
+                skip = (uint8_t *)malloc((size_t)n);
+                if (!skip) { free(f_own); return AURA_ERR_NOMEM; }
+                for (int64_t r = 0; r < n; r++) {
+                    int nul = s->nulls && s->nulls[r];
+                    uint32_t b;
+                    memcpy(&b, s->data + 4 * (size_t)r, 4);
+                    skip[r] = (uint8_t)(nul || f32_is_nan(b));
+                }
+            }
         } else {
-            memcpy(&x[r], s->data + 8 * r, 8);
-            skip[r] = (uint8_t)(nul || isnan(x[r]));
+            if (((uintptr_t)s->data & 7u) == 0) {
+                x = (const double *)s->data;
+            } else {
+                x_own = (double *)malloc(sizeof(double) * (size_t)n);
+                if (!x_own) return AURA_ERR_NOMEM;
+                memcpy(x_own, s->data, sizeof(double) * (size_t)n);
+                x = x_own;
+            }
+            for (int64_t r = 0; r < n; r++) {
+                if (s->nulls && s->nulls[r]) continue;
+                if (isnan(x[r])) { p->has_nan = 1; break; }
+            }
+            if (s->nulls || p->has_nan) {
+                skip = (uint8_t *)malloc((size_t)n);
+                if (!skip) { free(x_own); return AURA_ERR_NOMEM; }
+                for (int64_t r = 0; r < n; r++) {
+                    int nul = s->nulls && s->nulls[r];
+                    skip[r] = (uint8_t)(nul || isnan(x[r]));
+                }
+            }
         }
-        if (!nul && skip[r]) p->has_nan = 1;
     }
+
     p->exact_scale = -1;
     int exc_ok = !is_time;
     uint8_t scale = 255;
@@ -1343,20 +1383,18 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
         scale = (uint8_t)p->stated_scale;
         miss = 1; /* a stated scale keeps every value off its grid as an exception */
     } else if (!f32) {
-        scale = aura_f64_plan_scale(x, skip, n, &miss);
-        if (scale != 255) p->exact_scale = (int16_t)(miss == 0 ? scale : aura_f64_decimal_scale(x, skip, n));
+        scale = n > 0 ? aura_f64_plan_scale(x, skip, n, &miss) : 0;
+        if (scale != 255) p->exact_scale = (int16_t)(miss == 0 ? scale : (n > 0 ? aura_f64_decimal_scale(x, skip, n) : 0));
     } else {
         /* float32: the exact decimal scale of the sample, kept only when the coded sample is no larger than
            the coded 32-bit patterns (both planned and coded by the core on the sample; no fitted digit rule) */
-        float *f = (float *)malloc(sizeof(float) * (size_t)(n > 0 ? n : 1));
-        if (!f) { free(x); free(skip); free(a1); free(a2); return AURA_ERR_NOMEM; }
-        if (n > 0) memcpy(f, s->data, sizeof(float) * (size_t)n); /* no buffer when the file has no rows */
         uint8_t s32 = n > 0 ? aura_f32_decimal_scale(f, skip, n) : 0;
-        free(f);
         if (s32 != 255 && n > 0) {
             int64_t table_rows = more ? INT64_MAX : n; /* rows follow: a table of unknown size */
             int64_t m = price_sample_rows(n, table_rows);
-            double *xd = (double *)a1;
+            xd = (double *)malloc(sizeof(double) * (size_t)(m > 0 ? m : 1));
+            a2 = (int64_t *)malloc(sizeof(int64_t) * (size_t)(m > 0 ? m : 1));
+            if (!xd || !a2) { free(x_own); free(f_own); free(skip); free(xd); free(a2); return AURA_ERR_NOMEM; }
             for (int64_t r = 0; r < m; r++) {
                 uint32_t b;
                 memcpy(&b, s->data + 4 * r, 4);
@@ -1368,7 +1406,7 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
                                          xd, 1, s->nulls, m, table_rows);
             int64_t c_bits = price_column(ty, AURA_KIND_INT64, 0, (uint8_t)(nul | AURA_COL_UNSIGNED | AURA_COL_F32), a2, 0,
                                           s->nulls, m, table_rows);
-            if (c_dec < 0 || c_bits < 0) { free(x); free(skip); free(a1); free(a2); return AURA_ERR_NOMEM; }
+            if (c_dec < 0 || c_bits < 0) { free(x_own); free(f_own); free(skip); free(xd); free(a2); return AURA_ERR_NOMEM; }
             scale = c_dec <= c_bits ? s32 : 255;
         } else if (n == 0) {
             scale = 0;
@@ -1387,7 +1425,7 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
         p->kind = AURA_KIND_FLOAT64;
         p->scale = 255;
     }
-    free(x); free(skip); free(a1); free(a2);
+    free(x_own); free(f_own); free(skip); free(xd); free(a2);
     return AURA_OK;
 }
 
@@ -1903,7 +1941,7 @@ static void harmonize_places(TypedIn *t) {
 }
 
 /* The representation step of caller column i on its first n staged rows (1.5); is_time: it is the time column */
-static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time) {
+static int plan_column_raw(TypedIn *t, uint32_t i, int64_t n, int more, int is_time) {
     const AuraLogical *ty = &t->types[i];
     TPlan *p = &t->plan[i];
     const TStage *s = &t->st[i];
@@ -1924,7 +1962,7 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
         break;
     case AURA_T_FLOAT32: case AURA_T_FLOAT64: {
         int rc = plan_float_column(t, i, n, more, is_time);
-        if (rc != AURA_OK) return terr(rc, "out of memory");
+        if (rc != AURA_OK) return rc;
         break;
     }
     case AURA_T_DECIMAL:
@@ -1939,7 +1977,7 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
         /* values beyond int64 (in the sample, or possible later: precision above 18 digits) are exceptions */
         if (p->has_wide || (more && ty->dec_precision > 18)) p->flags |= AURA_COL_EXCEPTIONS;
         if (ty->dec_scale > 0 && (p->has_wide || ty->dec_scale > 18) && !is_time &&
-            plan_decimal_places(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
+            plan_decimal_places(t, i, n) != AURA_OK) return AURA_ERR_NOMEM;
         break;
     case AURA_T_TIMESTAMP: case AURA_T_DATE32: case AURA_T_DATE64:
         p->kind = AURA_KIND_INT64;
@@ -1948,13 +1986,50 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
     case AURA_T_STRING: case AURA_T_BINARY: case AURA_T_FIXED_BINARY:
         if (ty->type == AURA_T_FIXED_BINARY && ty->fixed_width == 16) { p->kind = AURA_KIND_BYTES16; break; }
         p->kind = AURA_KIND_STR;
-        if (!plain && !t->rel_key[i] && plan_text_column(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
+        if (!plain && !t->rel_key[i] && plan_text_column(t, i, n) != AURA_OK) return AURA_ERR_NOMEM;
         break;
     case AURA_T_UUID: p->kind = AURA_KIND_BYTES16; break;
     default: p->kind = AURA_KIND_INT64; break; /* integers, times of day, durations */
     }
     if (t->rel_key[i]) p->flags |= AURA_COL_KEY_STATS;
     return AURA_OK;
+}
+
+static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time) {
+    int rc = plan_column_raw(t, i, n, more, is_time);
+    return rc == AURA_OK ? AURA_OK : terr(rc, "out of memory");
+}
+
+typedef struct {
+    TypedIn *t;
+    int64_t  n;
+    int      more;
+    int32_t  ts;
+    int64_t  next;
+    int      rc;
+    PlanWork work;
+} PlanColJob;
+
+static void *plan_col_worker(void *arg) {
+    PlanColJob *J = (PlanColJob *)arg;
+    PlanWork w0 = g_plan_work;
+    for (;;) {
+        if (__atomic_load_n(&J->rc, __ATOMIC_RELAXED) != AURA_OK) break;
+        int64_t i = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (i >= (int64_t)J->t->n) break;
+        int rc = plan_column_raw(J->t, (uint32_t)i, J->n, J->more, (int32_t)i == J->ts);
+        if (rc != AURA_OK) {
+            int ok = AURA_OK;
+            __atomic_compare_exchange_n(&J->rc, &ok, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+    }
+    __atomic_fetch_add(&J->work.screened,  g_plan_work.screened  - w0.screened,  __ATOMIC_RELAXED);
+    __atomic_fetch_add(&J->work.estimated, g_plan_work.estimated - w0.estimated, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&J->work.priced,    g_plan_work.priced    - w0.priced,    __ATOMIC_RELAXED);
+    __atomic_fetch_add(&J->work.rows,      g_plan_work.rows      - w0.rows,      __ATOMIC_RELAXED);
+    g_plan_work = w0;
+    return NULL;
 }
 
 /* A saved plan on the first n staged rows: how each column is stored comes from the plan. Only the two flags that
@@ -2075,9 +2150,29 @@ static int typed_plan(AuraWriter *w, int64_t n, int more, const AuraArrayIn *col
     } else {
         ts = plan_time_column(t);
         if (ts < 0 && !(t->flags & AURA_W_NO_TIME)) time_note(t, n, w->time_note, sizeof w->time_note);
+        int n_exp = 0;
         for (uint32_t i = 0; i < t->n; i++) {
-            rc = plan_column(t, i, n, more, (int32_t)i == ts);
-            if (rc != AURA_OK) return rc;
+            uint8_t ty = t->types[i].type;
+            if (ty == AURA_T_FLOAT32 || ty == AURA_T_FLOAT64 || ty == AURA_T_DECIMAL ||
+                ((ty == AURA_T_STRING || ty == AURA_T_BINARY || ty == AURA_T_FIXED_BINARY) &&
+                 !t->rel_plain[i] && !t->no_discover && !t->rel_key[i]))
+                n_exp++;
+        }
+        if (n_exp >= 2 && n > 0) {
+            PlanColJob J = {t, n, more, ts, 0, AURA_OK, {0, 0, 0, 0}};
+            run_pool_job(plan_col_worker, &J, (int64_t)t->n, 0);
+            g_plan_work.screened  += J.work.screened;
+            g_plan_work.estimated += J.work.estimated;
+            g_plan_work.priced    += J.work.priced;
+            g_plan_work.rows      += J.work.rows;
+            if (J.rc != AURA_OK) return terr(J.rc, "out of memory");
+        } else {
+            for (uint32_t i = 0; i < t->n; i++) {
+                rc = plan_column(t, i, n, more, (int32_t)i == ts);
+                if (rc != AURA_OK) return rc;
+            }
+        }
+        for (uint32_t i = 0; i < t->n; i++) {
             if (!t->plan[i].has_wide && (int32_t)i != ts && wide_later(&cols[i], &t->types[i], n, rows) &&
                 plan_decimal_places(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
         }
