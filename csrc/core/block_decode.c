@@ -289,6 +289,38 @@ static void apply_exceptions(const WorkerScratch *ws, const int64_t *ticks, uint
     }
 }
 
+#ifndef AURA_VARIANT
+/* Narrow logical integer / float16 / raw-float32 width and SPEC 10 range [lo, lo + 2^bits); bits == 0 skips check. */
+static inline int narrow_int_spec(uint8_t logical_type, int *width, int64_t *lo, int *bits) {
+    switch (logical_type) {
+    case AURA_T_INT8:  *width = 1; *lo = INT8_MIN;  *bits = 8;  return 1;
+    case AURA_T_UINT8: *width = 1; *lo = 0;         *bits = 8;  return 1;
+    case AURA_T_INT16: *width = 2; *lo = INT16_MIN; *bits = 16; return 1;
+    case AURA_T_UINT16: case AURA_T_FLOAT16: *width = 2; *lo = 0; *bits = 16; return 1;
+    case AURA_T_INT32: case AURA_T_DATE32: case AURA_T_TIME32: *width = 4; *lo = INT32_MIN; *bits = 32; return 1;
+    case AURA_T_UINT32:  *width = 4; *lo = 0; *bits = 32; return 1;
+    case AURA_T_FLOAT32: *width = 4; *lo = 0; *bits = 0;  return 1;
+    default: return 0;
+    }
+}
+#endif
+
+/* Overwrite the exception rows of an emitted float32 column: grid double + stored delta, narrowed bit-exact. */
+static void apply_exceptions_f32(const WorkerScratch *ws, const int64_t *ticks, uint8_t scale, uint32_t *dst) {
+    int64_t m = ws->exc_n;
+    const int64_t *rows = ws->exc_buf, *dlt = rows + m;
+    double p10 = P10D[scale <= 18 ? scale : 0];
+    for (int64_t j = 0; j < m; j++) {
+        double g = (double)ticks[rows[j]] / p10;
+        uint64_t u;
+        memcpy(&u, &g, 8);
+        u += (uint64_t)dlt[j];
+        double ed;
+        memcpy(&ed, &u, 8);
+        dst[rows[j]] = simd_f64_to_f32_bits(ed);
+    }
+}
+
 /* A column with a text form (1.6): every row's exception word, 0 for a row of the form and id + 1 for a row
    whose text is entry id of the column's dictionary (lim entries; a larger id is a damaged file). Without o->hi
    a block holding an exception cannot be handed out. */
@@ -357,6 +389,31 @@ static int emit_column(const AuraSchema *s, const AuraSchema *fs, const int64_t 
         emit_nulls_col(col_null[i], n, o, off);
         if (n == 0) return AURA_OK;
         return emit_places(ws, col_i64[i], sl->scale, sl->logical.dec_scale, col_null[i], o, off, n);
+    }
+    const uint8_t out_mode = o->out_is_f64 & (OUT_NARROW | OUT_F64_BITS);
+    if (out_mode == (OUT_NARROW | AURA_OUT_F64) && sl->phys_kind == AURA_KIND_FLOAT64 &&
+        sl->logical.type == AURA_T_FLOAT32) {
+        emit_nulls_col(col_null[i], n, o, off);
+        uint32_t *dst32 = (uint32_t *)o->data + off;
+        emit_f32_strip(col_i64[i], n, sl->scale, dst32, use_nt && !col_null[i], 0);
+        if (col_null[i]) {
+            uint32_t nan32 = simd_f64_to_f32_bits(NAN);
+            for (int64_t k = 0; k < n; k++) if (col_null[i][k]) dst32[k] = nan32;
+        }
+        if ((sl->column_flags & AURA_COL_EXCEPTIONS) && ws->exc_n > 0)
+            apply_exceptions_f32(ws, col_i64[i], sl->scale, dst32);
+        return AURA_OK;
+    }
+    if (out_mode == OUT_NARROW && sl->phys_kind == AURA_KIND_INT64 && !(sl->column_flags & AURA_COL_EXCEPTIONS)) {
+        int nw = 0, nbits = 0;
+        int64_t nlo = 0;
+        if (narrow_int_spec(sl->logical.type, &nw, &nlo, &nbits)) {
+            emit_nulls_col(col_null[i], n, o, off);
+            uint8_t *dst = (uint8_t *)o->data + (size_t)nw * (size_t)off;
+            if (emit_narrow_int_strip(col_i64[i], n, dst, nw, nlo, nbits, use_nt, 0) < 0)
+                return AURA_ERR_CORRUPT;
+            return AURA_OK;
+        }
     }
     if (col_direct[i]) {
         emit_nulls_col(col_null[i], n, o, off);
@@ -670,15 +727,24 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
 
         const int want_this    = (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].data != NULL);
-        const int want_f64     = want_this ? ((out_cols[i].out_is_f64 & OUT_F64_BITS) != 0) : 0;
+        const uint8_t out_mode = want_this ? (out_cols[i].out_is_f64 & (OUT_NARROW | OUT_F64_BITS)) : 0;
+        const int want_narrow_f32 = want_this && out_mode == (OUT_NARROW | AURA_OUT_F64) &&
+                                    sl->phys_kind == AURA_KIND_FLOAT64 && sl->logical.type == AURA_T_FLOAT32;
+        int nw_w = 0, nw_bits = 0;
+        int64_t nw_lo = 0;
+        const int want_narrow_int = want_this && out_mode == OUT_NARROW && sl->phys_kind == AURA_KIND_INT64 &&
+                                    !(sl->column_flags & AURA_COL_EXCEPTIONS) && !sl->text_form &&
+                                    narrow_int_spec(sl->logical.type, &nw_w, &nw_lo, &nw_bits);
+        const int want_f64     = want_this && !want_narrow_int && !want_narrow_f32 &&
+                                 ((out_cols[i].out_is_f64 & OUT_F64_BITS) != 0);
         const int needed_later = last_use[i] > (int32_t)i;
 
         /* Zero-copy direct decode into caller's int64 buffer when eligible!
            With places or INT64 exceptions, immediate emit overwrites ticks with final values, so keep ticks
            separate in scratch whenever a later column reads this column. */
-        if (want_this && !want_f64 && sl->phys_kind == AURA_KIND_INT64 && n > 0 &&
-            !(needed_later && (col_has_places(&fs->columns[i]) ||
-                               ((sl->column_flags & AURA_COL_EXCEPTIONS) && !sl->text_form)))) {
+        if (want_this && !want_f64 && !want_narrow_int && !want_narrow_f32 && sl->phys_kind == AURA_KIND_INT64 &&
+            n > 0 && !(needed_later && (col_has_places(&fs->columns[i]) ||
+                                        ((sl->column_flags & AURA_COL_EXCEPTIONS) && !sl->text_form)))) {
             col_i64[i] = (int64_t *)out_cols[i].data + off;
             col_direct[i] = 1;
         }
@@ -845,8 +911,15 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 if (raw_null) {
                     if (is_const == 2) { /* all-null L_CONST: xv is already 0 */
                         if (want_this && !needed_later && !(sl->column_flags & AURA_COL_EXCEPTIONS) &&
-                            !sl->text_form && (col_direct[i] || want_f64)) {
-                            if (want_f64) {
+                            !sl->text_form && (col_direct[i] || want_f64 || want_narrow_f32 || want_narrow_int)) {
+                            if (want_narrow_f32) {
+                                uint32_t *dst32 = (uint32_t *)out_cols[i].data + off;
+                                uint32_t nan32 = simd_f64_to_f32_bits(NAN);
+                                for (int64_t k = 0; k < n; k++) dst32[k] = nan32;
+                            } else if (want_narrow_int) {
+                                if (n) memset((uint8_t *)out_cols[i].data + (size_t)nw_w * (size_t)off, 0,
+                                              (size_t)nw_w * (size_t)n);
+                            } else if (want_f64) {
                                 double *dst = (double *)out_cols[i].data + off;
                                 for (int64_t k = 0; k < n; k++) dst[k] = NAN;
                             }
@@ -1256,7 +1329,7 @@ static int check_narrow_out(const AuraSchema *s, const AuraMask *want_mask, cons
         default: continue;
         }
         const AuraColOut *o = &out_cols[i];
-        if (!o->data || (o->out_is_f64 & (OUT_F64_BITS | AURA_OUT_BITMAP_VALS))) continue;
+        if (!o->data || (o->out_is_f64 & (OUT_F64_BITS | AURA_OUT_BITMAP_VALS | OUT_NARROW))) continue;
         int64_t n = sl->axis ? n_child : n_parent;
         const int64_t *v = (const int64_t *)o->data + (sl->axis ? c_row0 : p_row0);
         uint64_t acc = 0;

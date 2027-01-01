@@ -39,6 +39,8 @@
 #define emit_i64_strip AURA_VNAME(emit_i64_strip, AURA_VARIANT)
 #define emit_f64_strip AURA_VNAME(emit_f64_strip, AURA_VARIANT)
 #define emit_numeric_col AURA_VNAME(emit_numeric_col, AURA_VARIANT)
+#define emit_f32_strip AURA_VNAME(emit_f32_strip, AURA_VARIANT)
+#define emit_narrow_int_strip AURA_VNAME(emit_narrow_int_strip, AURA_VARIANT)
 
 /* lane_decode.c */
 #define dec_lane_bytes16 AURA_VNAME(dec_lane_bytes16, AURA_VARIANT)
@@ -117,6 +119,7 @@
 #define apply_int_exceptions AURA_VNAME(apply_int_exceptions, AURA_VARIANT)
 #define emit_places AURA_VNAME(emit_places, AURA_VARIANT)
 #define apply_exceptions AURA_VNAME(apply_exceptions, AURA_VARIANT)
+#define apply_exceptions_f32 AURA_VNAME(apply_exceptions_f32, AURA_VARIANT)
 #define apply_text_exceptions AURA_VNAME(apply_text_exceptions, AURA_VARIANT)
 #define emit_column AURA_VNAME(emit_column, AURA_VARIANT)
 #define decode_block AURA_VNAME(decode_block, AURA_VARIANT)

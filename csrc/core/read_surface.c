@@ -668,10 +668,29 @@ static uint8_t decode_form(const AuraColumn *c, uint32_t flags) {
     return 0;
 }
 
+/* Narrow logical byte width (1, 2, or 4) when decode_block can emit directly into the final buffer, else 0. */
+static size_t col_narrow_bytes(const AuraColumn *c, uint8_t form, uint32_t flags) {
+    if ((flags & AURA_OUT_WIDE) || c->text_form) return 0;
+    const uint8_t t = c->logical.type;
+    if (c->phys_kind == AURA_KIND_INT64 && !(form & AURA_OUT_F64) && !(c->column_flags & AURA_COL_EXCEPTIONS)) {
+        switch (t) {
+        case AURA_T_INT8: case AURA_T_UINT8: return 1;
+        case AURA_T_INT16: case AURA_T_UINT16: case AURA_T_FLOAT16: return 2;
+        case AURA_T_INT32: case AURA_T_UINT32: case AURA_T_DATE32: case AURA_T_TIME32:
+        case AURA_T_FLOAT32: return 4;
+        default: return 0;
+        }
+    }
+    if (c->phys_kind == AURA_KIND_FLOAT64 && t == AURA_T_FLOAT32 && (form & AURA_OUT_F64))
+        return 4;
+    return 0;
+}
+
 /* Does out_column_ directly steal d->data[i] without copying/narrowing when idx == NULL? */
 static int col_steals_data(const AuraColumn *c, uint8_t form, uint32_t flags, int has_hi) {
     const AuraLogical *lg = &c->logical;
     if (lg->type == AURA_T_NULL) return 0;
+    if (form & OUT_NARROW) return 1;
     if (c->text_form || c->phys_kind == AURA_KIND_STR)
         return !c->text_form && c->phys_kind == AURA_KIND_STR &&
                ((flags & AURA_OUT_TEXT_DICT) || ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT));
@@ -739,7 +758,10 @@ static int dec_read(const AuraFile *f, int64_t b0, int64_t b1, const uint8_t *ru
         if (bm && (c->column_flags & AURA_COL_NULLABLE)) d->form[i] |= AURA_OUT_BITMAP_NULLS;
         const int has_hi = col_has_words(c) && !(d->form[i] & AURA_OUT_F64);
         const int use_slab = slab_r && ((slab_axes >> c->axis) & 1);
-        const size_t dsz = (d->form[i] & AURA_OUT_BITMAP_VALS) ? (size_t)(n + 7) / 8 : dec_elem_size(c) * (size_t)n;
+        const size_t nw = use_slab ? col_narrow_bytes(c, d->form[i], flags) : 0;
+        if (nw) d->form[i] |= OUT_NARROW;
+        const size_t dsz = (d->form[i] & AURA_OUT_BITMAP_VALS) ? (size_t)(n + 7) / 8
+                         : (nw ? nw : dec_elem_size(c)) * (size_t)n;
         if (use_slab && col_steals_data(c, d->form[i], flags, has_hi)) d->data[i] = res_slab_alloc(slab_r, dsz);
         if (!d->data[i]) d->data[i] = ra_alloc(d->al, dsz);
         if (!d->data[i]) rc = AURA_ERR_NOMEM;
@@ -1262,12 +1284,19 @@ static int out_column_(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, con
         return AURA_OK;
     }
     case AURA_T_INT8: case AURA_T_UINT8:
-        o->values = narrow_vals(r, (const int64_t *)d->data[i], idx, n, 1); break;
+        o->values = (d->form[i] & OUT_NARROW) ? rows_of(r, d, i, &d->data[i], idx, n, 1, nthreads)
+                                              : narrow_vals(r, (const int64_t *)d->data[i], idx, n, 1);
+        break;
     case AURA_T_INT16: case AURA_T_UINT16: case AURA_T_FLOAT16:
-        o->values = narrow_vals(r, (const int64_t *)d->data[i], idx, n, 2); break;
+        o->values = (d->form[i] & OUT_NARROW) ? rows_of(r, d, i, &d->data[i], idx, n, 2, nthreads)
+                                              : narrow_vals(r, (const int64_t *)d->data[i], idx, n, 2);
+        break;
     case AURA_T_INT32: case AURA_T_UINT32: case AURA_T_DATE32: case AURA_T_TIME32:
-        o->values = narrow_vals(r, (const int64_t *)d->data[i], idx, n, 4); break;
+        o->values = (d->form[i] & OUT_NARROW) ? rows_of(r, d, i, &d->data[i], idx, n, 4, nthreads)
+                                              : narrow_vals(r, (const int64_t *)d->data[i], idx, n, 4);
+        break;
     case AURA_T_FLOAT32:
+        if (d->form[i] & OUT_NARROW) { o->values = rows_of(r, d, i, &d->data[i], idx, n, 4, nthreads); break; }
         if (c->phys_kind == AURA_KIND_INT64) { o->values = narrow_vals(r, (const int64_t *)d->data[i], idx, n, 4); break; }
         if (!(d->form[i] & AURA_OUT_F64)) { o->values_type = AURA_T_INT64; o->values = rows_of(r, d, i, &d->data[i], idx, n, 8, nthreads); break; }
         {

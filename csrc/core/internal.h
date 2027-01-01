@@ -213,9 +213,11 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
    Accepts optional pre-allocated sym_scratch (size >= n + IL_W) to avoid per-lane malloc/mmap.
    Sets *out_is_const = 1 if lane was L_CONST (allowing SIMD ramp fast path on OP_STEP!). */
 
-/* out_is_f64 of AuraColOut: any of its low six bits asks for doubles (it was a 0 / 1 flag), the top two
-   for bitmaps (AURA_OUT_BITMAP_VALS, AURA_OUT_BITMAP_NULLS) */
-#define OUT_F64_BITS 0x3Fu
+/* out_is_f64 of AuraColOut: bits 0..4 ask for doubles (AURA_OUT_F64 = 0x01), bit 5 (OUT_NARROW, internal to
+   read_surface.c) emits directly in the column's 1/2/4-byte logical width (or 4-byte float32 with AURA_OUT_F64),
+   and bits 6..7 ask for bitmaps (AURA_OUT_BITMAP_VALS, AURA_OUT_BITMAP_NULLS). */
+#define OUT_F64_BITS 0x1Fu
+#define OUT_NARROW   0x20u
 #define OUT_BITMAPS  (AURA_OUT_BITMAP_VALS | AURA_OUT_BITMAP_NULLS)
 #define MAX_STATE_COLS 8
 
