@@ -4,9 +4,10 @@
 //! callers and by the DataFusion `TableProvider` in `integrations/datafusion/`.
 
 use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_void};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::PathBuf;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -19,7 +20,10 @@ use arrow_array::{
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
     UInt32Array, UInt64Array, UInt8Array,
 };
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_buffer::alloc::Allocation;
+use arrow_buffer::{
+    ArrowNativeType, BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
 use crate::error::{check_last, Error, Result};
@@ -192,73 +196,329 @@ fn col_name(col: &ffi::AuraArrayOut) -> std::borrow::Cow<'_, str> {
     unsafe { CStr::from_ptr(col.name) }.to_string_lossy()
 }
 
-/// The offsets of a text column of `n` rows for an Arrow type with 32-bit offsets, refused when its bytes do not fit.
-fn offsets32(col: &ffi::AuraArrayOut, n: usize) -> Result<Vec<i32>> {
-    if col.offsets_width == 4 {
-        return Ok(
-            unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }.to_vec(),
-        );
-    }
-    let offs = unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) };
-    if let Some(&end) = offs.last().filter(|&&e| e > i64::from(i32::MAX)) {
-        return Err(Error::custom(format!(
-            "column '{}': {end} bytes in one read do not fit a string or binary array with 32-bit offsets \
-             (at most {}); read fewer rows at once, or use the large type",
-            col_name(col),
-            i32::MAX
-        )));
-    }
-    Ok(offs.iter().map(|&v| v as i32).collect())
+/// Owned C-core `AuraResult` kept alive as the backing [`Allocation`] of zero-copy Arrow buffers.
+///
+/// For streaming scans (`aura_scan_take`), each `OwnedAuraResult` holds one decoded block
+/// (at most `block_rows` rows of only the scan's requested columns, packed in a 64-byte-aligned
+/// C slab owned independently of `AuraFile`), matching standard Arrow `RecordBatch` buffer sharing.
+/// Every `Buffer` derived from this result holds an `Arc<OwnedAuraResult>`, and `aura_result_free`
+/// runs once the last derived `Buffer` is dropped.
+pub(crate) struct OwnedAuraResult {
+    ptr: *mut ffi::AuraResult,
 }
 
-/// Convert one Aura C output column (`AuraArrayOut`) into an Arrow [`ArrayRef`].
+// SAFETY: After `aura_read` / `aura_scan_take` returns an `AuraResult`, its buffers are immutable,
+// independent of `AuraFile`, and freed solely by `aura_result_free` when the last `Arc` drops.
+unsafe impl Send for OwnedAuraResult {}
+unsafe impl Sync for OwnedAuraResult {}
+impl UnwindSafe for OwnedAuraResult {}
+impl RefUnwindSafe for OwnedAuraResult {}
+
+impl OwnedAuraResult {
+    pub(crate) fn new(ptr: *mut ffi::AuraResult) -> Arc<Self> {
+        Arc::new(Self { ptr })
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const ffi::AuraResult {
+        self.ptr as *const ffi::AuraResult
+    }
+}
+
+impl Drop for OwnedAuraResult {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::aura_result_free(self.ptr) };
+        }
+    }
+}
+
+#[inline]
+fn checked_byte_len(len: usize, elem_size: usize) -> Result<usize> {
+    let bytes = len
+        .checked_mul(elem_size)
+        .ok_or_else(|| Error::custom("AuraArrayOut buffer byte length overflow"))?;
+    if bytes > isize::MAX as usize {
+        return Err(Error::custom(format!(
+            "AuraArrayOut buffer byte length {bytes} exceeds isize::MAX"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn byte_buffer(ptr: *const u8, len: usize, owner: Option<&Arc<OwnedAuraResult>>) -> Result<Buffer> {
+    if len == 0 {
+        return Ok(Buffer::from(&[][..]));
+    }
+    if len > isize::MAX as usize {
+        return Err(Error::custom(format!(
+            "AuraArrayOut byte buffer length {len} exceeds isize::MAX"
+        )));
+    }
+    if ptr.is_null() {
+        return Err(Error::custom(format!(
+            "AuraArrayOut has null buffer pointer for non-empty length {len}"
+        )));
+    }
+    if let Some(o) = owner {
+        let owner_arc: Arc<dyn Allocation> = o.clone();
+        // SAFETY: `ptr` is non-null, `len <= isize::MAX`, and `ptr` points to `len` immutable
+        // bytes owned by `o` (`AuraResult`) that stay valid until `o` is dropped (`csrc/aura.h:1295`).
+        Ok(unsafe {
+            Buffer::from_custom_allocation(NonNull::new_unchecked(ptr as *mut u8), len, owner_arc)
+        })
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Ok(Buffer::from_slice_ref(bytes))
+    }
+}
+
+#[inline]
+unsafe fn read_unaligned_elem<T: Copy>(ptr: *const c_void, i: usize) -> T {
+    unsafe { ptr::read_unaligned((ptr as *const u8).add(i * std::mem::size_of::<T>()) as *const T) }
+}
+
+fn scalar_buffer<T: ArrowNativeType>(
+    ptr: *const c_void,
+    len: usize,
+    owner: Option<&Arc<OwnedAuraResult>>,
+) -> Result<ScalarBuffer<T>> {
+    if len == 0 {
+        return Ok(ScalarBuffer::from(Vec::<T>::new()));
+    }
+    let byte_len = checked_byte_len(len, std::mem::size_of::<T>())?;
+    if ptr.is_null() {
+        return Err(Error::custom(format!(
+            "AuraArrayOut has null buffer pointer for non-empty length {len}"
+        )));
+    }
+    if let Some(o) = owner {
+        if (ptr as usize) % std::mem::align_of::<T>() == 0 {
+            let buf = byte_buffer(ptr as *const u8, byte_len, Some(o))?;
+            return Ok(ScalarBuffer::new(buf, 0, len));
+        }
+    }
+    // Copy raw bytes into a fresh 64-byte-aligned Arrow Buffer so unaligned caller pointers
+    // never form an unaligned `&[T]` slice reference.
+    let raw = unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len) };
+    let buf = Buffer::from_slice_ref(raw);
+    Ok(ScalarBuffer::new(buf, 0, len))
+}
+
+fn checked_offset_buffer<O: ArrowNativeType + Ord + Default>(
+    offs: ScalarBuffer<O>,
+    col: &ffi::AuraArrayOut,
+) -> Result<OffsetBuffer<O>> {
+    if offs.is_empty() {
+        return Err(Error::custom(format!(
+            "column '{}': empty offsets buffer",
+            col_name(col)
+        )));
+    }
+    if offs[0] < O::default() {
+        return Err(Error::custom(format!(
+            "column '{}': negative starting offset",
+            col_name(col)
+        )));
+    }
+    if !offs.windows(2).all(|w| w[0] <= w[1]) {
+        return Err(Error::custom(format!(
+            "column '{}': offsets must be monotonically non-decreasing",
+            col_name(col)
+        )));
+    }
+    // SAFETY: verified non-empty, non-negative start, and monotonically non-decreasing above.
+    Ok(unsafe { OffsetBuffer::new_unchecked(offs) })
+}
+
+/// The offsets of a text column of `n` rows for an Arrow type with 32-bit offsets, refused when its bytes do not fit.
+fn offsets32(
+    col: &ffi::AuraArrayOut,
+    n: usize,
+    n_plus_1: usize,
+    owner: Option<&Arc<OwnedAuraResult>>,
+) -> Result<ScalarBuffer<i32>> {
+    if col.offsets.is_null() {
+        if n == 0 {
+            return Ok(ScalarBuffer::from(vec![0i32; 1]));
+        }
+        return Err(Error::custom(format!(
+            "column '{}': null offsets pointer for {n} rows",
+            col_name(col)
+        )));
+    }
+    match col.offsets_width {
+        4 => scalar_buffer::<i32>(col.offsets, n_plus_1, owner),
+        8 => {
+            checked_byte_len(n_plus_1, std::mem::size_of::<i64>())?;
+            let end = unsafe { read_unaligned_elem::<i64>(col.offsets, n) };
+            if end < 0 {
+                return Err(Error::custom(format!(
+                    "column '{}': negative 64-bit offset {end}",
+                    col_name(col)
+                )));
+            }
+            if end > i64::from(i32::MAX) {
+                return Err(Error::custom(format!(
+                    "column '{}': {end} bytes in one read do not fit a string or binary array with 32-bit offsets \
+                     (at most {}); read fewer rows at once, or use the large type",
+                    col_name(col),
+                    i32::MAX
+                )));
+            }
+            let mut out = Vec::with_capacity(n_plus_1);
+            for i in 0..n_plus_1 {
+                let v = unsafe { read_unaligned_elem::<i64>(col.offsets, i) };
+                let v32 = i32::try_from(v).map_err(|_| {
+                    Error::custom(format!(
+                        "column '{}': offset {v} at index {i} does not fit a 32-bit offset",
+                        col_name(col)
+                    ))
+                })?;
+                if v32 < 0 {
+                    return Err(Error::custom(format!(
+                        "column '{}': negative offset {v} at index {i}",
+                        col_name(col)
+                    )));
+                }
+                out.push(v32);
+            }
+            Ok(ScalarBuffer::from(out))
+        }
+        w => Err(Error::custom(format!(
+            "column '{}': invalid offsets_width {w} (expected 4 or 8)",
+            col_name(col)
+        ))),
+    }
+}
+
+/// The offsets of a text/binary column of `n` rows for an Arrow type with 64-bit offsets.
+fn offsets64(
+    col: &ffi::AuraArrayOut,
+    n: usize,
+    n_plus_1: usize,
+    owner: Option<&Arc<OwnedAuraResult>>,
+) -> Result<ScalarBuffer<i64>> {
+    if col.offsets.is_null() {
+        if n == 0 {
+            return Ok(ScalarBuffer::from(vec![0i64; 1]));
+        }
+        return Err(Error::custom(format!(
+            "column '{}': null offsets pointer for {n} rows",
+            col_name(col)
+        )));
+    }
+    match col.offsets_width {
+        8 => scalar_buffer::<i64>(col.offsets, n_plus_1, owner),
+        4 => {
+            checked_byte_len(n_plus_1, std::mem::size_of::<i64>())?;
+            let mut out = Vec::with_capacity(n_plus_1);
+            for i in 0..n_plus_1 {
+                let v = unsafe { read_unaligned_elem::<i32>(col.offsets, i) };
+                if v < 0 {
+                    return Err(Error::custom(format!(
+                        "column '{}': negative offset {v} at index {i}",
+                        col_name(col)
+                    )));
+                }
+                out.push(i64::from(v));
+            }
+            Ok(ScalarBuffer::from(out))
+        }
+        w => Err(Error::custom(format!(
+            "column '{}': invalid offsets_width {w} (expected 4 or 8)",
+            col_name(col)
+        ))),
+    }
+}
+
+/// Convert one Aura C output column (`AuraArrayOut`) into an Arrow [`ArrayRef`], copying its buffers.
 pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<ArrayRef> {
-    let n = col.length as usize;
+    aura_col_to_arrow_inner(col, dt, None)
+}
+
+/// Convert one Aura C output column into an Arrow [`ArrayRef`] backed zero-copy by `owner`.
+///
+/// UTF-8 validation on `Utf8`/`LargeUtf8` remains enforced via `StringArray::try_new` /
+/// `LargeStringArray::try_new` because the C reader does not validate string bytes on decode.
+pub(crate) fn aura_col_to_arrow_owned(
+    col: &ffi::AuraArrayOut,
+    dt: &DataType,
+    owner: &Arc<OwnedAuraResult>,
+) -> Result<ArrayRef> {
+    aura_col_to_arrow_inner(col, dt, Some(owner))
+}
+
+fn aura_col_to_arrow_inner(
+    col: &ffi::AuraArrayOut,
+    dt: &DataType,
+    owner: Option<&Arc<OwnedAuraResult>>,
+) -> Result<ArrayRef> {
+    let n = usize::try_from(col.length).map_err(|_| {
+        Error::custom(format!(
+            "column '{}': negative length {}",
+            col_name(col),
+            col.length
+        ))
+    })?;
+    if n > isize::MAX as usize {
+        return Err(Error::custom(format!(
+            "column '{}': length {n} exceeds isize::MAX",
+            col_name(col)
+        )));
+    }
+    let n_plus_1 = n.checked_add(1).ok_or_else(|| {
+        Error::custom(format!("column '{}': length {n} overflows", col_name(col)))
+    })?;
     let nulls = if col.validity.is_null() || col.null_count == 0 {
         None
     } else {
         let nb = n.div_ceil(8);
-        let bytes = unsafe { std::slice::from_raw_parts(col.validity, nb) };
         Some(NullBuffer::new(BooleanBuffer::new(
-            Buffer::from_slice_ref(bytes),
+            byte_buffer(col.validity, nb, owner)?,
             0,
             n,
         )))
     };
 
     if col.list_size > 0 {
+        let list_i32 = i32::try_from(col.list_size).map_err(|_| {
+            Error::custom(format!(
+                "column '{}': list_size {} exceeds i32::MAX",
+                col_name(col),
+                col.list_size
+            ))
+        })?;
         let k = col.list_size as usize;
-        let total = n * k;
+        let total = n.checked_mul(k).ok_or_else(|| {
+            Error::custom(format!(
+                "column '{}': fixed_size_list element count overflow ({n} * {k})",
+                col_name(col)
+            ))
+        })?;
         let child: ArrayRef = if col.values_type == ffi::AURA_T_FLOAT64 {
-            let s = if total > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const f64, total) }
-            } else {
-                &[]
-            };
-            Arc::new(Float64Array::new(ScalarBuffer::from(s.to_vec()), None))
+            Arc::new(Float64Array::new(
+                scalar_buffer::<f64>(col.values, total, owner)?,
+                None,
+            ))
         } else {
-            let s = if total > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const i64, total) }
-            } else {
-                &[]
-            };
-            Arc::new(Int64Array::new(ScalarBuffer::from(s.to_vec()), None))
+            Arc::new(Int64Array::new(
+                scalar_buffer::<i64>(col.values, total, owner)?,
+                None,
+            ))
         };
         let field = Arc::new(Field::new("item", child.data_type().clone(), false));
         return Ok(Arc::new(
-            FixedSizeListArray::try_new(field, k as i32, child, nulls)
+            FixedSizeListArray::try_new(field, list_i32, child, nulls)
                 .map_err(|e| Error::custom(format!("fixed_size_list build failed: {e}")))?,
         ));
     }
 
     macro_rules! prim_arr {
         ($arr_ty:ty, $prim:ty) => {{
-            let slice = if n > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const $prim, n) }
-            } else {
-                &[]
-            };
-            Arc::new(<$arr_ty>::new(ScalarBuffer::from(slice.to_vec()), nulls)) as ArrayRef
+            Arc::new(<$arr_ty>::new(
+                scalar_buffer::<$prim>(col.values, n, owner)?,
+                nulls,
+            )) as ArrayRef
         }};
     }
 
@@ -266,13 +526,8 @@ pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<Array
         DataType::Null => Arc::new(NullArray::new(n)),
         DataType::Boolean => {
             let nb = n.div_ceil(8);
-            let bytes = if nb > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const u8, nb) }
-            } else {
-                &[]
-            };
             Arc::new(BooleanArray::new(
-                BooleanBuffer::new(Buffer::from_slice_ref(bytes), 0, n),
+                BooleanBuffer::new(byte_buffer(col.values as *const u8, nb, owner)?, 0, n),
                 nulls,
             ))
         }
@@ -294,12 +549,7 @@ pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<Array
         DataType::Time64(TimeUnit::Microsecond) => prim_arr!(Time64MicrosecondArray, i64),
         DataType::Time64(TimeUnit::Nanosecond) => prim_arr!(Time64NanosecondArray, i64),
         DataType::Timestamp(u, tz) => {
-            let slice = if n > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const i64, n) }
-            } else {
-                &[]
-            };
-            let sb = ScalarBuffer::from(slice.to_vec());
+            let sb = scalar_buffer::<i64>(col.values, n, owner)?;
             match u {
                 TimeUnit::Second => {
                     Arc::new(TimestampSecondArray::new(sb, nulls).with_timezone_opt(tz.clone()))
@@ -323,19 +573,29 @@ pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<Array
         },
         DataType::Decimal128(p, s) => {
             macro_rules! widen {
-                ($prim:ty) => {
-                    unsafe { std::slice::from_raw_parts(col.values as *const $prim, n) }
-                        .iter()
-                        .map(|&v| i128::from(v))
-                        .collect()
-                };
+                ($prim:ty) => {{
+                    checked_byte_len(n, std::mem::size_of::<i128>())?;
+                    if col.values.is_null() {
+                        return Err(Error::custom(format!(
+                            "column '{}': null values pointer for {n} Decimal128 rows",
+                            col_name(col)
+                        )));
+                    }
+                    let mut out = Vec::with_capacity(n);
+                    for i in 0..n {
+                        out.push(i128::from(unsafe {
+                            read_unaligned_elem::<$prim>(col.values, i)
+                        }));
+                    }
+                    ScalarBuffer::from(out)
+                }};
             }
             // a decimal comes in the width it was written with
-            let vals: Vec<i128> = match col.value_bytes {
-                _ if n == 0 => Vec::new(),
+            let vals: ScalarBuffer<i128> = match col.value_bytes {
+                _ if n == 0 => ScalarBuffer::from(Vec::new()),
                 4 => widen!(i32),
                 8 => widen!(i64),
-                16 => widen!(i128),
+                16 => scalar_buffer::<i128>(col.values, n, owner)?,
                 w => {
                     return Err(Error::custom(format!(
                         "column '{}': a decimal of {w} bytes does not fit Decimal128",
@@ -344,102 +604,64 @@ pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<Array
                 }
             };
             Arc::new(
-                Decimal128Array::new(ScalarBuffer::from(vals), nulls)
+                Decimal128Array::new(vals, nulls)
                     .with_precision_and_scale(*p, *s)
                     .map_err(|e| Error::custom(format!("decimal128 build failed: {e}")))?,
             )
         }
         DataType::FixedSizeBinary(w) => {
-            let bytes = if n > 0 && *w > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const u8, n * (*w as usize)) }
-            } else {
-                &[]
-            };
+            let width = usize::try_from(*w).map_err(|_| {
+                Error::custom(format!(
+                    "column '{}': negative FixedSizeBinary width {}",
+                    col_name(col),
+                    *w
+                ))
+            })?;
+            let blen = checked_byte_len(n, width)?;
+            let vals = byte_buffer(col.values as *const u8, blen, owner)?;
             Arc::new(
-                FixedSizeBinaryArray::try_new(*w, Buffer::from_slice_ref(bytes), nulls)
+                FixedSizeBinaryArray::try_new(*w, vals, nulls)
                     .map_err(|e| Error::custom(format!("fixed_size_binary build failed: {e}")))?,
             )
         }
         DataType::Utf8 => {
-            let offs = offsets32(col, n)?;
-            let blen = *offs.last().unwrap_or(&0) as usize;
-            let bytes = if blen > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
-            } else {
-                &[]
-            };
+            let offs = checked_offset_buffer(offsets32(col, n, n_plus_1, owner)?, col)?;
+            let blen = usize::try_from(*offs.last().unwrap_or(&0))
+                .map_err(|_| Error::custom("negative utf8 offset"))?;
+            let vals = byte_buffer(col.values as *const u8, blen, owner)?;
             Arc::new(
-                StringArray::try_new(
-                    OffsetBuffer::new(ScalarBuffer::from(offs)),
-                    Buffer::from_slice_ref(bytes),
-                    nulls,
-                )
-                .map_err(|e| Error::custom(format!("utf8 build failed: {e}")))?,
+                StringArray::try_new(offs, vals, nulls)
+                    .map_err(|e| Error::custom(format!("utf8 build failed: {e}")))?,
             )
         }
         DataType::LargeUtf8 => {
-            let offs: Vec<i64> = if col.offsets_width == 8 {
-                unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) }.to_vec()
-            } else {
-                unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }
-                    .iter()
-                    .map(|&v| v as i64)
-                    .collect()
-            };
-            let blen = *offs.last().unwrap_or(&0) as usize;
-            let bytes = if blen > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
-            } else {
-                &[]
-            };
+            let offs = checked_offset_buffer(offsets64(col, n, n_plus_1, owner)?, col)?;
+            let blen = usize::try_from(*offs.last().unwrap_or(&0))
+                .map_err(|_| Error::custom("negative large_utf8 offset"))?;
+            let vals = byte_buffer(col.values as *const u8, blen, owner)?;
             Arc::new(
-                LargeStringArray::try_new(
-                    OffsetBuffer::new(ScalarBuffer::from(offs)),
-                    Buffer::from_slice_ref(bytes),
-                    nulls,
-                )
-                .map_err(|e| Error::custom(format!("large_utf8 build failed: {e}")))?,
+                LargeStringArray::try_new(offs, vals, nulls)
+                    .map_err(|e| Error::custom(format!("large_utf8 build failed: {e}")))?,
             )
         }
         DataType::Binary => {
-            let offs = offsets32(col, n)?;
-            let blen = *offs.last().unwrap_or(&0) as usize;
-            let bytes = if blen > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
-            } else {
-                &[]
-            };
+            let offs = checked_offset_buffer(offsets32(col, n, n_plus_1, owner)?, col)?;
+            let blen = usize::try_from(*offs.last().unwrap_or(&0))
+                .map_err(|_| Error::custom("negative binary offset"))?;
+            let vals = byte_buffer(col.values as *const u8, blen, owner)?;
             Arc::new(
-                BinaryArray::try_new(
-                    OffsetBuffer::new(ScalarBuffer::from(offs)),
-                    Buffer::from_slice_ref(bytes),
-                    nulls,
-                )
-                .map_err(|e| Error::custom(format!("binary build failed: {e}")))?,
+                BinaryArray::try_new(offs, vals, nulls)
+                    .map_err(|e| Error::custom(format!("binary build failed: {e}")))?,
             )
         }
         DataType::LargeBinary => {
-            let offs: Vec<i64> = if col.offsets_width == 8 {
-                unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) }.to_vec()
-            } else {
-                unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }
-                    .iter()
-                    .map(|&v| v as i64)
-                    .collect()
-            };
-            let blen = *offs.last().unwrap_or(&0) as usize;
-            let bytes = if blen > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
-            } else {
-                &[]
-            };
+            let offs = checked_offset_buffer(offsets64(col, n, n_plus_1, owner)?, col)?;
+            let blen = usize::try_from(*offs.last().unwrap_or(&0))
+                .map_err(|_| Error::custom("negative large_binary offset"))?;
+            let vals = byte_buffer(col.values as *const u8, blen, owner)?;
             Arc::new(
-                LargeBinaryArray::try_new(
-                    OffsetBuffer::new(ScalarBuffer::from(offs)),
-                    Buffer::from_slice_ref(bytes),
-                    nulls,
-                )
-                .map_err(|e| Error::custom(format!("large_binary build failed: {e}")))?,
+                LargeBinaryArray::try_new(offs, vals, nulls)
+                    .map_err(|e| Error::custom(format!("large_binary build failed: {e}")))?,
             )
         }
         other => {
@@ -487,31 +709,23 @@ impl ArrowScanOptions {
     }
 }
 
-/// Result of converting an `AuraResult` into a [`RecordBatch`].
+/// Result of converting an owned `AuraResult` into a zero-copy [`RecordBatch`].
 fn result_to_record_batch(
-    res: *const ffi::AuraResult,
+    owner: Arc<OwnedAuraResult>,
     target_schema: &SchemaRef,
 ) -> Result<RecordBatch> {
+    let res = owner.as_ptr();
     let ncols = unsafe { ffi::aura_result_ncolumns(res) } as usize;
-    let mut by_name: std::collections::HashMap<String, *const ffi::AuraArrayOut> =
-        std::collections::HashMap::with_capacity(ncols);
-    for i in 0..ncols {
-        let out = unsafe { ffi::aura_result_column(res, i as u32) };
-        if out.is_null() {
-            continue;
-        }
-        let name = unsafe { CStr::from_ptr((*out).name) }
-            .to_string_lossy()
-            .into_owned();
-        by_name.insert(name, out);
-    }
 
     if target_schema.fields().is_empty() {
-        let nrows = by_name
-            .values()
-            .next()
-            .map(|&p| unsafe { (*p).length as usize })
-            .unwrap_or(0);
+        let mut nrows = 0usize;
+        for i in 0..ncols {
+            let out = unsafe { ffi::aura_result_column(res, i as u32) };
+            if !out.is_null() {
+                nrows = unsafe { (*out).length as usize };
+                break;
+            }
+        }
         return RecordBatch::try_new_with_options(
             target_schema.clone(),
             Vec::new(),
@@ -520,16 +734,50 @@ fn result_to_record_batch(
         .map_err(|e| Error::custom(format!("empty-projection RecordBatch failed: {e}")));
     }
 
-    let mut arrays = Vec::with_capacity(target_schema.fields().len());
-    for field in target_schema.fields() {
-        let &col_ptr = by_name.get(field.name()).ok_or_else(|| {
-            Error::custom(format!(
-                "column '{}' missing from Aura result",
-                field.name()
-            ))
-        })?;
+    let fields = target_schema.fields();
+    let mut arrays = Vec::with_capacity(fields.len());
+    // Fast path: C core returns columns in the exact requested order; compare CStr bytes directly
+    // with zero String/HashMap allocations. Fall back to a borrowed &[u8] lookup if reordered.
+    let mut fallback: Option<std::collections::HashMap<&[u8], *const ffi::AuraArrayOut>> = None;
+    for (idx, field) in fields.iter().enumerate() {
+        let want = field.name().as_bytes();
+        let col_ptr = if idx < ncols {
+            let p = unsafe { ffi::aura_result_column(res, idx as u32) };
+            if !p.is_null()
+                && !unsafe { (*p).name.is_null() }
+                && unsafe { CStr::from_ptr((*p).name) }.to_bytes() == want
+            {
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let col_ptr = match col_ptr {
+            Some(p) => p,
+            None => {
+                let map = fallback.get_or_insert_with(|| {
+                    let mut m = std::collections::HashMap::with_capacity(ncols);
+                    for i in 0..ncols {
+                        let out = unsafe { ffi::aura_result_column(res, i as u32) };
+                        if !out.is_null() && !unsafe { (*out).name.is_null() } {
+                            let bytes = unsafe { CStr::from_ptr((*out).name) }.to_bytes();
+                            m.insert(bytes, out);
+                        }
+                    }
+                    m
+                });
+                *map.get(want).ok_or_else(|| {
+                    Error::custom(format!(
+                        "column '{}' missing from Aura result",
+                        field.name()
+                    ))
+                })?
+            }
+        };
         let col = unsafe { &*col_ptr };
-        arrays.push(aura_col_to_arrow(col, field.data_type())?);
+        arrays.push(aura_col_to_arrow_owned(col, field.data_type(), &owner)?);
     }
     RecordBatch::try_new(target_schema.clone(), arrays)
         .map_err(|e| Error::custom(format!("RecordBatch build failed: {e}")))
@@ -674,9 +922,7 @@ impl AuraArrowScanner {
         let mut res = ptr::null_mut();
         check_last(unsafe { ffi::aura_read(file.raw_ptr(), &ro, &mut res) })?;
         self.blocks_decoded += file.num_blocks();
-        let batch = result_to_record_batch(res, &self.projected_schema);
-        unsafe { ffi::aura_result_free(res) };
-        let batch = batch?;
+        let batch = result_to_record_batch(OwnedAuraResult::new(res), &self.projected_schema)?;
         if batch.num_rows() == 0 {
             return Ok(None);
         }
@@ -793,9 +1039,9 @@ impl Iterator for AuraArrowScanner {
             }
 
             if let Some(active) = &mut self.active {
-                let mut res: *const ffi::AuraResult = ptr::null();
+                let mut res: *mut ffi::AuraResult = ptr::null_mut();
                 let mut blk = 0i64;
-                let rc = unsafe { ffi::aura_scan_next(active.scan, &mut res, &mut blk) };
+                let rc = unsafe { ffi::aura_scan_take(active.scan, &mut res, &mut blk) };
                 if rc < 0 {
                     self.active = None;
                     return Some(Err(check_last(rc).unwrap_err()));
@@ -805,10 +1051,12 @@ impl Iterator for AuraArrowScanner {
                     continue;
                 }
                 self.blocks_decoded += 1;
-                let batch = match result_to_record_batch(res, &self.projected_schema) {
-                    Ok(b) => b,
-                    Err(e) => return Some(Err(e)),
-                };
+                let batch =
+                    match result_to_record_batch(OwnedAuraResult::new(res), &self.projected_schema)
+                    {
+                        Ok(b) => b,
+                        Err(e) => return Some(Err(e)),
+                    };
                 if batch.num_rows() == 0 {
                     continue;
                 }

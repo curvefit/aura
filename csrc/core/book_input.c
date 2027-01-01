@@ -765,16 +765,10 @@ static int book_rank_cmp(const void *a, const void *b) {
     return (x->v > y->v) - (x->v < y->v);
 }
 
-/* The book of rows [0, ns) with side classes cls (bid_class: the class whose prices are lower), prices from column px
-   and quantities from column qt (a level rests while its quantity is above 0): after every row where both sides rest,
-   is the best bid below the best ask? 1 when it is after more than half of them. A price or a quantity column taken
-   for the other one, or a column that is neither, leaves the sides crossed (levels that never go, prices that are not
-   prices). */
-static int book_uncrossed(const TypedIn *t, const uint8_t *cls, int bid_class, uint32_t px, uint32_t qt, int64_t ns) {
+/* Rank the prices of column px over rows [0, ns) once so book_uncrossed_ranked can test every candidate qty column
+   without re-sorting ns prices per q. Returns R (number of distinct prices), or 0 on error. */
+static int64_t book_rank_prices(const TypedIn *t, uint32_t px, int64_t ns, BookRank *rk, int64_t *lvl) {
     if (ns <= 0) return 0;
-    BookRank *rk = (BookRank *)malloc(sizeof(BookRank) * (size_t)ns);
-    int64_t *lvl = (int64_t *)malloc(sizeof(int64_t) * (size_t)ns);
-    if (!rk || !lvl) { free(rk); free(lvl); return 0; }
     for (int64_t r = 0; r < ns; r++) { rk[r].v = st_double(t, px, r); rk[r].r = r; }
     qsort(rk, (size_t)ns, sizeof *rk, book_rank_cmp);
     int64_t R = 0;
@@ -782,11 +776,19 @@ static int book_uncrossed(const TypedIn *t, const uint8_t *cls, int bid_class, u
         if (k && rk[k].v != rk[k - 1].v) R++;
         lvl[rk[k].r] = R;
     }
-    R++;
+    return R + 1;
+}
+
+/* The book of rows [0, ns) with side classes cls (bid_class: the class whose prices are lower), pre-ranked prices
+   lvl[0..ns) in [0, R) and quantities from column qt (a level rests while its quantity is above 0): after every row
+   where both sides rest, is the best bid below the best ask? 1 when it is after more than half of them. */
+static int book_uncrossed_ranked(const TypedIn *t, const uint8_t *cls, int bid_class, const int64_t *lvl, int64_t R,
+                                 uint32_t qt, int64_t ns, uint64_t *rest[2]) {
+    if (ns <= 0 || R <= 0) return 0;
     const int64_t W = (R + 63) / 64;
-    uint64_t *rest[2] = {(uint64_t *)calloc((size_t)W, 8), (uint64_t *)calloc((size_t)W, 8)};
+    memset(rest[0], 0, (size_t)W * 8);
+    memset(rest[1], 0, (size_t)W * 8);
     int64_t best[2] = {-1, -1}, both = 0, ok = 0; /* best bid: the highest resting level; best ask: the lowest */
-    if (!rest[0] || !rest[1]) { free(rk); free(lvl); free(rest[0]); free(rest[1]); return 0; }
     for (int64_t r = 0; r < ns; r++) {
         const int g = cls[r] != bid_class; /* 0 bid, 1 ask */
         const int64_t k = lvl[r];
@@ -815,7 +817,6 @@ static int book_uncrossed(const TypedIn *t, const uint8_t *cls, int bid_class, u
         }
         if (best[0] >= 0 && best[1] >= 0) { both++; ok += best[0] < best[1]; }
     }
-    free(rk); free(lvl); free(rest[0]); free(rest[1]);
     return both > 0 && 2 * ok > both;
 }
 
@@ -849,6 +850,11 @@ static int guess_book(TypedIn *t, int64_t n, int32_t ts, const uint8_t *numc, in
     const int st_s = *side >= 0, st_p = *px >= 0, st_q = *qt >= 0;
     uint8_t *cls = (uint8_t *)malloc((size_t)(ns ? ns : 1)), *cand = (uint8_t *)calloc(t->n, 1),
             *two = (uint8_t *)calloc(t->n, 1), *qok = (uint8_t *)calloc(t->n, 1);
+    BookRank *rk = NULL;
+    int64_t *lvl = NULL;
+    uint64_t *rest[2] = {NULL, NULL};
+    int64_t rest_wcap = 0, ranked_R = 0;
+    int32_t ranked_p = -1;
     int32_t ps[BOOK_PICKS][3];
     int pd[BOOK_PICKS], np = 0, found = 0;
     msg[0] = 0;
@@ -872,7 +878,25 @@ static int guess_book(TypedIn *t, int64_t n, int32_t ts, const uint8_t *numc, in
             if (!d) continue;
             for (uint32_t q = 0; q < t->n; q++) {
                 if (q == s || q == p || (st_q && (int32_t)q != *qt) || (!st_q && !qok[q])) continue;
-                if (!book_uncrossed(t, cls, d > 0 ? 0 : 1, p, q, ns)) continue;
+                if (ns <= 0) continue;
+                if (ranked_p != (int32_t)p) {
+                    if (!rk) rk = (BookRank *)malloc(sizeof(BookRank) * (size_t)ns);
+                    if (!lvl) lvl = (int64_t *)malloc(sizeof(int64_t) * (size_t)ns);
+                    if (!rk || !lvl) { snprintf(msg, mcap, "out of memory"); goto out; }
+                    ranked_R = book_rank_prices(t, p, ns, rk, lvl);
+                    ranked_p = (int32_t)p;
+                    const int64_t W = (ranked_R + 63) / 64;
+                    if (W > rest_wcap) {
+                        uint64_t *r0 = (uint64_t *)realloc(rest[0], (size_t)W * 8);
+                        if (!r0) { snprintf(msg, mcap, "out of memory"); goto out; }
+                        rest[0] = r0;
+                        uint64_t *r1 = (uint64_t *)realloc(rest[1], (size_t)W * 8);
+                        if (!r1) { snprintf(msg, mcap, "out of memory"); goto out; }
+                        rest[1] = r1;
+                        rest_wcap = W;
+                    }
+                }
+                if (!book_uncrossed_ranked(t, cls, d > 0 ? 0 : 1, lvl, ranked_R, q, ns, rest)) continue;
                 if (np < BOOK_PICKS) { ps[np][0] = (int32_t)s; ps[np][1] = (int32_t)p; ps[np][2] = (int32_t)q; pd[np] = d; }
                 np++;
             }
@@ -971,6 +995,7 @@ static int guess_book(TypedIn *t, int64_t n, int32_t ts, const uint8_t *numc, in
     }
 out:
     free(cls); free(cand); free(two); free(qok);
+    free(rk); free(lvl); free(rest[0]); free(rest[1]);
     return found;
 }
 
@@ -1100,6 +1125,7 @@ static int st_gather(TypedIn *t, uint32_t c, const int64_t *idx, int64_t m) {
         for (int64_t k = 0; k < m; k++) o.ids[k] = s->ids[idx[k]];
         o.data = s->data; o.cap = s->cap; o.nbytes = s->nbytes; o.offs = s->offs; o.ocap = s->ocap;
         o.dn = s->dn; o.ht = s->ht; o.hcap = s->hcap;
+        o.hseed[0] = s->hseed[0]; o.hseed[1] = s->hseed[1];
         s->data = NULL; s->offs = NULL; s->ht = NULL;
     } else if (lg->type != AURA_T_NULL) {
         if (s->offs) {
@@ -1129,9 +1155,9 @@ static int st_gather(TypedIn *t, uint32_t c, const int64_t *idx, int64_t m) {
     return AURA_OK;
 }
 
-/* Blocks per batch of book_feed: fewer calls against a larger conversion buffer (16 bytes per row and column).
-   Not a value of the data: it changes no byte of the file. */
-#define BOOK_CHUNK 8
+/* Blocks per batch of book_feed: match WRITE_WAVE_MAX so order-book waves saturate all worker threads
+   (memory-capped by child rows per chunk). Not a value of the data: it changes no byte of the file. */
+#define BOOK_CHUNK WRITE_WAVE_MAX
 
 /* ---- Coding the book --------------------------------------------------------------------------------------- */
 /* One stored column of the book: the caller column it comes from (or -1 for one the book adds: its values in
@@ -1173,9 +1199,11 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
     int64_t m0 = 0, c0 = 0;
     while (m0 < m && rc == AURA_OK) {
         int64_t m1 = m0, c1 = c0;
-        for (int b = 0; b < BOOK_CHUNK && m1 < m; b++) {
+        const int max_b = (!w->hints_ready) ? (BOOK_CHUNK + 1) : BOOK_CHUNK;
+        for (int b = 0; b < max_b && m1 < m; b++) {
             int64_t bp, bcn;
             block_extent(sc, m, (const int64_t *const *)gc, m1, &bp, &bcn);
+            if (b > 0 && c1 - c0 + bcn > (INT64_C(4) << 20)) break;
             m1 += bp;
             c1 += bcn;
         }
@@ -1185,6 +1213,7 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
         for (uint32_t j = 0; j < sc->num_columns && rc == AURA_OK; j++) {
             const AuraColumn *col = &sc->columns[j];
             if (bc[j].caller < 0) { /* a flag the book adds */
+                if ((rc = cv_ensure_buf(t, j, (size_t)(nm ? nm : 1))) != AURA_OK) { rc = terr(rc, "out of memory"); break; }
                 uint8_t *o = (uint8_t *)t->cv_buf[j];
                 memcpy(o, bc[j].extra + m0, (size_t)nm);
                 cin[j].data = o;
@@ -2129,6 +2158,45 @@ done:
     return rc;
 }
 
+/* Fast streaming validation for a float price/qty column whose planned scale is already fixed: checks nulls and -0.0,
+   then verifies exactness at the planned scale directly without scanning scales 0..18 via aura_f64/f32_decimal_scale.
+   Preserves exact multi-error precedence with st_book_number_ -> book_stream_exact on every failure combination. */
+static int book_stream_check_num(TypedIn *t, uint32_t c, int64_t nl, int qty, int *inexact, char *why, size_t wcap) {
+    const uint8_t ty = t->types[c].type;
+    *inexact = 0;
+    if (ty != AURA_T_FLOAT64 && ty != AURA_T_FLOAT32) return st_book_number_(t, c, nl, qty, why, wcap);
+    if (st_has_null(t, c, nl)) return st_book_number_(t, c, nl, qty, why, wcap);
+    const uint8_t *d = t->st[c].data;
+    if (ty == AURA_T_FLOAT64) {
+        uint64_t neg0 = 0;
+        for (int64_t r = 0; r < nl; r++) {
+            uint64_t u;
+            memcpy(&u, d + 8 * (size_t)r, 8);
+            neg0 |= (uint64_t)(u == 0x8000000000000000ULL);
+        }
+        if (neg0) return st_book_number_(t, c, nl, qty, why, wcap);
+    } else {
+        uint32_t neg0 = 0;
+        for (int64_t r = 0; r < nl; r++) {
+            uint32_t u;
+            memcpy(&u, d + 4 * (size_t)r, 4);
+            neg0 |= (uint32_t)(u == 0x80000000U);
+        }
+        if (neg0) return st_book_number_(t, c, nl, qty, why, wcap);
+    }
+    if (nl > 0) {
+        const uint8_t sc = t->plan[c].scale;
+        const int64_t bad = ty == AURA_T_FLOAT64 ? aura_f64_first_inexact((const double *)(const void *)d, NULL, nl, sc)
+                                                 : aura_f32_first_inexact((const float *)(const void *)d, NULL, nl, sc);
+        if (bad >= 0) {
+            *inexact = 1;
+            if (!st_book_number_(t, c, nl, 0, why, wcap)) return 0;
+        }
+    }
+    if (qty && !st_nonneg(t, c, nl, why, wcap)) return 0;
+    return 1;
+}
+
 /* Code the complete messages among the staged rows (all of them when final) and drop their rows */
 static int book_stream_flush(AuraWriter *w, int final) {
     TypedIn *t = w->typed;
@@ -2153,9 +2221,11 @@ static int book_stream_flush(AuraWriter *w, int final) {
     if ((rc = book_rows_levels(t, child, lvl, nl, kept, swapped)) != AURA_OK) goto done;
     if (mo && !(is_ask_l = (uint8_t *)malloc((size_t)(nl ? nl : 1)))) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
     if (!side_rows(t, (uint32_t)side, nl, w->derived, is_ask_l, why, sizeof why)) BS_FAIL("%s", why);
-    if (!st_book_number_(t, (uint32_t)px, nl, 0, why, sizeof why)) BS_FAIL("%s", why);
-    if (!st_book_number_(t, (uint32_t)qt, nl, 1, why, sizeof why)) BS_FAIL("%s", why);
-    if (!book_stream_exact(t, (uint32_t)px, nl, why, sizeof why) || !book_stream_exact(t, (uint32_t)qt, nl, why, sizeof why))
+    int px_inexact = 0, qt_inexact = 0;
+    if (!book_stream_check_num(t, (uint32_t)px, nl, 0, &px_inexact, why, sizeof why)) BS_FAIL("%s", why);
+    if (!book_stream_check_num(t, (uint32_t)qt, nl, 1, &qt_inexact, why, sizeof why)) BS_FAIL("%s", why);
+    if ((px_inexact && !book_stream_exact(t, (uint32_t)px, nl, why, sizeof why)) ||
+        (qt_inexact && !book_stream_exact(t, (uint32_t)qt, nl, why, sizeof why)))
         BS_FAIL("%s", why);
     if (!bs->any_zero) bs->any_zero = st_any_zero(t, (uint32_t)qt, nl);
     book_rows_back(t, kept, swapped);
@@ -2264,7 +2334,13 @@ static int book_stream_write(AuraWriter *w, const AuraArrayIn *cols, int64_t row
             if (r == rows) return AURA_OK; /* the plan waits for a row beyond the held ones, or finish */
             if ((rc = book_stream_plan(w, 1)) != AURA_OK) return rc;
         }
-        const int64_t take = rows - r < S ? rows - r : S;
+        int64_t wave_cap = t->n ? ((INT64_C(32) << 20) / (int64_t)t->n) : (INT64_C(2) << 20);
+        if (wave_cap < S) wave_cap = S;
+        if (wave_cap > (INT64_C(4) << 20)) wave_cap = INT64_C(4) << 20;
+        int64_t want = rows - r < wave_cap ? rows - r : wave_cap;
+        int tfull = 0;
+        int64_t take = text_rows(t, cols, r, want, staged_text(t, 0, t->n, t->st_rows), w->text_mem, &tfull);
+        if (take == 0) take = rows - r < S ? rows - r : S;
         if ((rc = tstage_append(t, cols, r, take)) != AURA_OK) return terr(rc, "out of memory");
         r += take;
         if ((rc = book_stream_flush(w, 0)) != AURA_OK) return rc;
@@ -3444,9 +3520,11 @@ static int book_grouped_feed_arrays(AuraWriter *w, const AuraArrayIn *sa, int64_
     int64_t m0 = 0, c0 = 0;
     while (m0 < m && rc == AURA_OK) {
         int64_t m1 = m0, c1 = c0;
-        for (int b = 0; b < BOOK_CHUNK && m1 < m; b++) {
+        const int max_b = (!w->hints_ready) ? (BOOK_CHUNK + 1) : BOOK_CHUNK;
+        for (int b = 0; b < max_b && m1 < m; b++) {
             int64_t bp, bcn;
             block_extent(sc, m, gc, m1, &bp, &bcn);
+            if (b > 0 && c1 - c0 + bcn > (INT64_C(4) << 20)) break;
             m1 += bp;
             c1 += bcn;
         }
@@ -3456,6 +3534,7 @@ static int book_grouped_feed_arrays(AuraWriter *w, const AuraArrayIn *sa, int64_
         for (uint32_t j = 0; j < sc->num_columns && rc == AURA_OK; j++) {
             const AuraColumn *col = &sc->columns[j];
             if (bg->bc[j].caller < 0) {
+                if ((rc = cv_ensure_buf(t, j, (size_t)(nm ? nm : 1))) != AURA_OK) { rc = terr(rc, "out of memory"); break; }
                 uint8_t *o = (uint8_t *)t->cv_buf[j];
                 memcpy(o, bg->bc[j].extra + m0, (size_t)nm);
                 cin[j].data = o;

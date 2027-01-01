@@ -55,7 +55,7 @@ use parquet::thrift::TSerializable;
 use sha2::{Digest, Sha256};
 use thrift::protocol::TCompactInputProtocol;
 
-use crate::arrow_bridge::aura_col_to_arrow;
+use crate::arrow_bridge::{aura_col_to_arrow_owned, OwnedAuraResult};
 use crate::error::{check_last, Error, Result};
 use crate::ffi;
 use crate::read::File;
@@ -1574,19 +1574,13 @@ impl Drop for Scan {
     }
 }
 
-struct Res(*mut ffi::AuraResult);
-
-impl Drop for Res {
-    fn drop(&mut self) {
-        unsafe { ffi::aura_result_free(self.0) };
-    }
-}
+struct Res(Arc<OwnedAuraResult>);
 
 impl Scan {
     fn next(&mut self) -> Result<Option<Res>> {
         let (mut r, mut block) = (ptr::null_mut(), 0);
         match unsafe { ffi::aura_scan_take(self.0, &mut r, &mut block) } {
-            1 => Ok(Some(Res(r))),
+            1 => Ok(Some(Res(OwnedAuraResult::new(r)))),
             0 => Ok(None),
             rc => Err(check_last(rc).unwrap_err()),
         }
@@ -1595,8 +1589,9 @@ impl Scan {
 
 impl Res {
     fn columns(&self) -> impl Iterator<Item = &ffi::AuraArrayOut> {
-        let n = unsafe { ffi::aura_result_ncolumns(self.0) };
-        (0..n).map(|i| unsafe { &*ffi::aura_result_column(self.0, i) })
+        let ptr = self.0.as_ptr();
+        let n = unsafe { ffi::aura_result_ncolumns(ptr) };
+        (0..n).map(move |i| unsafe { &*ffi::aura_result_column(ptr, i) })
     }
 
     /// About how many bytes the columns' values take.
@@ -1622,7 +1617,7 @@ impl Res {
             )));
         }
         let columns = self.columns().zip(wide.fields());
-        let arrays = columns.map(|(col, f)| array(col, f.name(), f.data_type()));
+        let arrays = columns.map(|(col, f)| array(col, f.name(), f.data_type(), &self.0));
         RecordBatch::try_new(wide.clone(), arrays.collect::<Result<_>>()?)
             .map_err(pq("construct Arrow RecordBatch"))
     }
@@ -1642,14 +1637,15 @@ impl Res {
             return Err(Error::custom("not the columns asked for")); // the core gives what it was asked for
         }
         let of = |(col, (name, dt)): (&ffi::AuraArrayOut, &(String, DataType))| {
-            array(col, name, &wide_type(dt))
+            array(col, name, &wide_type(dt), &self.0)
         };
         let arrays = self.columns().zip(parents.iter().chain(&children)).map(of);
         let arrays: Vec<ArrayRef> = arrays.collect::<Result<_>>()?;
         let (parents, children) = arrays.split_at(parents.len());
-        let rows = unsafe { ffi::aura_result_rows(self.0) } as usize;
+        let ptr = self.0.as_ptr();
+        let rows = unsafe { ffi::aura_result_rows(ptr) } as usize;
         let counts = (0..lists.groups() as u32).map(|g| unsafe {
-            let p = ffi::aura_result_level_counts(self.0, g);
+            let p = ffi::aura_result_level_counts(ptr, g);
             if p.is_null() || rows == 0 {
                 &[][..]
             } else {
@@ -1669,8 +1665,14 @@ impl Res {
     }
 }
 
-/// An output column as an array of the wide type `want`. The file is not trusted: it must be stored as that type.
-fn array(col: &ffi::AuraArrayOut, name: &str, want: &DataType) -> Result<ArrayRef> {
+/// An output column as an array of the wide type `want`, backed zero-copy by `owner`.
+/// The file is not trusted: it must be stored as that type.
+fn array(
+    col: &ffi::AuraArrayOut,
+    name: &str,
+    want: &DataType,
+    owner: &Arc<OwnedAuraResult>,
+) -> Result<ArrayRef> {
     let stored = wide_type(&aura_logical_to_dt(&col.type_)?);
     let same = match (&stored, want) {
         // the file cuts a long time zone name
@@ -1682,7 +1684,7 @@ fn array(col: &ffi::AuraArrayOut, name: &str, want: &DataType) -> Result<ArrayRe
             "column '{name}' is stored as {stored:?}, the schema saved in '{REVERT_ATTACHMENT_NAME}' says {want:?}"
         )));
     }
-    aura_col_to_arrow(col, want)
+    aura_col_to_arrow_owned(col, want, owner)
 }
 
 impl<'a> Blocks<'a> {
@@ -1741,7 +1743,9 @@ impl<'a> Blocks<'a> {
             let mut r = ptr::null_mut();
             let opt = Self::options(&[], self.threads);
             check_last(unsafe { ffi::aura_read(self.file.raw_ptr(), &opt, &mut r) })?;
-            return Ok(Box::new(std::iter::once(Res(r).batch(&self.wide))));
+            return Ok(Box::new(std::iter::once(
+                Res(OwnedAuraResult::new(r)).batch(&self.wide),
+            )));
         }
         let (names, wide) = match column {
             None => (vec![], self.wide.clone()),
@@ -1856,16 +1860,36 @@ impl<'a> Blocks<'a> {
         // The core decodes blocks ahead, two more than its threads: of large blocks (long texts, many columns) that
         // is held down to a few batches' worth, by what the first one takes, or one of the average text if that is more.
         let mut threads = self.threads;
+        let total_blocks = self.file.num_blocks().max(1);
+        if total_blocks <= 1 {
+            threads = 1;
+        }
+        let mut first_res: Option<Res> = None;
+        let mut reuse_scan: Option<Scan> = None;
         if threads > 1 {
-            if let Some(first) = self.scan(names, 1)?.next()? {
-                let blocks = self.file.num_blocks().max(1);
-                let text = self.dictionary_bytes(names)? / blocks;
+            let mut probe = self.scan(names, 1)?;
+            if let Some(first) = probe.next()? {
+                let text = self.dictionary_bytes(names)? / total_blocks;
                 let blocks = 8 * BATCH_BYTES / first.bytes().max(text).max(1);
                 threads = threads.min(blocks.saturating_sub(2)).max(1);
+                if threads == 1 {
+                    first_res = Some(first);
+                    reuse_scan = Some(probe);
+                }
+            } else {
+                reuse_scan = Some(probe);
             }
         }
-        let mut scan = self.scan(names, threads)?;
-        Ok(std::iter::from_fn(move || scan.next().transpose()))
+        let mut scan = match reuse_scan {
+            Some(s) => s,
+            None => self.scan(names, threads)?,
+        };
+        Ok(std::iter::from_fn(move || {
+            if let Some(b) = first_res.take() {
+                return Some(Ok(b));
+            }
+            scan.next().transpose()
+        }))
     }
 }
 
@@ -2465,7 +2489,7 @@ fn table_schema(file: &File) -> Result<SchemaRef> {
     let mut opt = Blocks::options(&[], 1);
     opt.rows = none.as_ptr();
     check_last(unsafe { ffi::aura_read(file.raw_ptr(), &opt, &mut r) })?;
-    let r = Res(r);
+    let r = Res(OwnedAuraResult::new(r));
     let field = |col: &ffi::AuraArrayOut| {
         let name = unsafe { std::ffi::CStr::from_ptr(col.name) }.to_string_lossy();
         Ok(Field::new(name, aura_logical_to_dt(&col.type_)?, true))

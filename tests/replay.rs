@@ -456,3 +456,452 @@ fn calls_for_backtest_logic_match_the_step() {
         );
     }
 }
+
+#[test]
+fn step_sparse_gaps_chunk_boundaries_and_replay_book_width_switch() {
+    use aura::Step64;
+
+    // Build a 2-block book where Block 0 has 32-bit sizes and Block 1 has 64-bit sizes (> u32::MAX),
+    // with sparse resting levels separated by exact 8-wide chunk boundary gaps (7, 8, 9, 15, 16, 17, 64, 128).
+    let gaps: &[usize] = &[7, 8, 9, 15, 16, 17, 64, 128];
+    let mut ts = Vec::new();
+    let mut snap = Vec::new();
+    let mut nb = Vec::new();
+    let mut na = Vec::new();
+    let mut px = Vec::new();
+    let mut qty = Vec::new();
+
+    let mut m = 0i64;
+    for blk in 0..2usize {
+        let base_qty: i64 = if blk == 0 { 10 } else { (1i64 << 35) + 10 };
+        // Emit 35 messages per block (block_size=30 ensures 2+ blocks with different size widths).
+        let mut bid_prices = Vec::new();
+        let mut ask_prices = Vec::new();
+        let mut p_b = 10_000i64;
+        let mut p_a = 10_001i64;
+        bid_prices.push(p_b);
+        ask_prices.push(p_a);
+        for &g in gaps {
+            p_b -= (g + 1) as i64;
+            p_a += (g + 1) as i64;
+            bid_prices.push(p_b);
+            ask_prices.push(p_a);
+        }
+        // Snapshot establishing all resting levels across every gap boundary
+        ts.push(m);
+        snap.push(true);
+        nb.push(bid_prices.len() as i64);
+        na.push(ask_prices.len() as i64);
+        for &p in &bid_prices {
+            px.push(p);
+            qty.push(base_qty);
+        }
+        for &p in &ask_prices {
+            px.push(p);
+            qty.push(base_qty + 1);
+        }
+        m += 1;
+
+        // Sequentially wipe each best bid & ask to force `walk()` across every exact gap length
+        // (and all the way to an empty book on the last wipe), then repopulate!
+        for rep in 0..3 {
+            for k in 0..bid_prices.len() {
+                ts.push(m);
+                snap.push(false);
+                nb.push(1);
+                na.push(1);
+                px.push(bid_prices[k]);
+                qty.push(0);
+                px.push(ask_prices[k]);
+                qty.push(0);
+                m += 1;
+            }
+            if rep < 2 {
+                ts.push(m);
+                snap.push(true);
+                nb.push(bid_prices.len() as i64);
+                na.push(ask_prices.len() as i64);
+                for &p in &bid_prices {
+                    px.push(p);
+                    qty.push(base_qty + rep as i64 + 2);
+                }
+                for &p in &ask_prices {
+                    px.push(p);
+                    qty.push(base_qty + rep as i64 + 3);
+                }
+                m += 1;
+            }
+        }
+    }
+
+    let b = Batch::new_grouped(
+        vec![
+            ("ts", Column::Int64(ts)),
+            ("is_snapshot", Column::Bool(snap)),
+        ],
+        vec![("bids", -1, nb), ("asks", 1, na)],
+        vec![
+            (
+                "price",
+                Column::Fixed64 {
+                    values: px,
+                    scale: 0,
+                },
+            ),
+            (
+                "qty",
+                Column::Fixed64 {
+                    values: qty,
+                    scale: 0,
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    let mut w = Writer::create_memory(&Schema::book(0, 0).unwrap().with_block_size(30)).unwrap();
+    w.write_batch(&b).unwrap();
+    let f = File::from_bytes(w.finish_into_vec().unwrap()).unwrap();
+    let r = f.replay(1).unwrap();
+    assert!(r.num_blocks() >= 2);
+
+    let mut saw_32 = false;
+    let mut saw_64 = false;
+    let mut expected_msg_tops: Vec<(usize, u32, u32, i64, i64)> = Vec::new();
+    for (bi, blk) in r.blocks().enumerate() {
+        let ix: Vec<usize> = match blk.index {
+            Indexes::U16(s) => s.iter().map(|&k| k as usize).collect(),
+            Indexes::U32(s) => s.iter().map(|&k| k as usize).collect(),
+        };
+        match blk.size {
+            Sizes::U32(sz) => {
+                saw_32 = true;
+                let mut st = Step::start(&blk, Vec::new()).unwrap();
+                let mut plain = st.book.clone();
+                let (mut row, mut ci) = (0usize, 0usize);
+                for (g, &gr) in blk.group_rows.iter().enumerate() {
+                    for _ in 0..gr {
+                        st.step(ix[row], sz[row]);
+                        plain[ix[row]] = sz[row];
+                        let pb = (0..blk.bid_levels)
+                            .find(|&k| plain[k] != 0)
+                            .unwrap_or(blk.levels);
+                        let pa = (blk.bid_levels..blk.levels)
+                            .find(|&k| plain[k] != 0)
+                            .unwrap_or(blk.levels);
+                        assert_eq!(
+                            (st.bid, st.ask, st.bid_size, st.ask_size),
+                            (pb, pa, plain[pb], plain[pa])
+                        );
+                        row += 1;
+                    }
+                    let c0 = ci;
+                    while ci < blk.clear_group.len() && blk.clear_group[ci] as usize == g {
+                        plain[blk.clear_index[ci] as usize] = 0;
+                        ci += 1;
+                    }
+                    if ci > c0 {
+                        st.clear(&blk.clear_index[c0..ci]);
+                    }
+                    expected_msg_tops.push((
+                        bi,
+                        if st.bid < blk.levels {
+                            st.bid as u32
+                        } else {
+                            blk.bid_levels as u32
+                        },
+                        st.ask as u32,
+                        st.bid_size as i64,
+                        st.ask_size as i64,
+                    ));
+                }
+            }
+            Sizes::I64(sz) => {
+                saw_64 = true;
+                let mut st = Step64::start(&blk, Vec::new()).unwrap();
+                let mut plain = st.book.clone();
+                let (mut row, mut ci) = (0usize, 0usize);
+                for (g, &gr) in blk.group_rows.iter().enumerate() {
+                    for _ in 0..gr {
+                        st.step(ix[row], sz[row]);
+                        plain[ix[row]] = sz[row];
+                        let pb = (0..blk.bid_levels)
+                            .find(|&k| plain[k] > 0)
+                            .unwrap_or(blk.levels);
+                        let pa = (blk.bid_levels..blk.levels)
+                            .find(|&k| plain[k] > 0)
+                            .unwrap_or(blk.levels);
+                        assert_eq!(
+                            (st.bid, st.ask, st.bid_size, st.ask_size),
+                            (pb, pa, plain[pb], plain[pa])
+                        );
+                        row += 1;
+                    }
+                    let c0 = ci;
+                    while ci < blk.clear_group.len() && blk.clear_group[ci] as usize == g {
+                        plain[blk.clear_index[ci] as usize] = 0;
+                        ci += 1;
+                    }
+                    if ci > c0 {
+                        st.clear(&blk.clear_index[c0..ci]);
+                    }
+                    expected_msg_tops.push((
+                        bi,
+                        if st.bid < blk.levels {
+                            st.bid as u32
+                        } else {
+                            blk.bid_levels as u32
+                        },
+                        st.ask as u32,
+                        st.bid_size,
+                        st.ask_size,
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        saw_32 && saw_64,
+        "test must cover both 32-bit and 64-bit size blocks"
+    );
+
+    // Verify ReplayBook switches `out.wide` cleanly across 32-bit -> 64-bit block transitions.
+    let mut rb = r.book().unwrap();
+    let mut tops = Tops::new();
+    let mut msg_i = 0usize;
+    let mut rb_saw_32 = false;
+    let mut rb_saw_64 = false;
+    loop {
+        let k = rb.messages(5, &mut tops).unwrap();
+        if k == 0 {
+            break;
+        }
+        let bs: Vec<i64> = match tops.bid_size() {
+            Sizes::U32(s) => {
+                rb_saw_32 = true;
+                s.iter().map(|&v| v as i64).collect()
+            }
+            Sizes::I64(s) => {
+                rb_saw_64 = true;
+                s.to_vec()
+            }
+        };
+        let asz: Vec<i64> = match tops.ask_size() {
+            Sizes::U32(s) => s.iter().map(|&v| v as i64).collect(),
+            Sizes::I64(s) => s.to_vec(),
+        };
+        for j in 0..k {
+            assert_eq!(
+                (
+                    tops.block(),
+                    tops.bid_index()[j],
+                    tops.ask_index()[j],
+                    bs[j],
+                    asz[j]
+                ),
+                expected_msg_tops[msg_i],
+                "ReplayBook mismatch at msg {msg_i}"
+            );
+            msg_i += 1;
+        }
+    }
+    assert_eq!(msg_i, expected_msg_tops.len());
+    assert!(
+        rb_saw_32 && rb_saw_64,
+        "ReplayBook must observe both 32-bit and 64-bit widths"
+    );
+}
+
+#[test]
+fn stepv_sparse_gaps_width_switch_and_step64_negative_values() {
+    use aura::Step64;
+
+    // 1. Multi-block StepV book with sparse gaps across exact 8-wide boundaries (7,8,9,15,16,17,64,128)
+    //    AND 32-bit -> 64-bit size width transition across blocks.
+    let gaps: &[usize] = &[7, 8, 9, 15, 16, 17, 64, 128];
+    let (mut ts, mut snap, mut nb, mut na) = (vec![], vec![], vec![], vec![]);
+    let (mut px, mut qty, mut orders) = (vec![], vec![], vec![]);
+    let mut m = 0i64;
+    for blk in 0..2usize {
+        let base_qty: i64 = if blk == 0 { 10 } else { (1i64 << 35) + 10 };
+        let mut bid_prices = vec![10_000i64];
+        let mut ask_prices = vec![10_001i64];
+        for &g in gaps {
+            bid_prices.push(*bid_prices.last().unwrap() - (g + 1) as i64);
+            ask_prices.push(*ask_prices.last().unwrap() + (g + 1) as i64);
+        }
+        ts.push(m);
+        snap.push(true);
+        nb.push(bid_prices.len() as i64);
+        na.push(ask_prices.len() as i64);
+        for (idx, &p) in bid_prices.iter().enumerate() {
+            px.push(p);
+            qty.push(base_qty + idx as i64);
+            orders.push(1 + idx as i64);
+        }
+        for (idx, &p) in ask_prices.iter().enumerate() {
+            px.push(p);
+            qty.push(base_qty + 100 + idx as i64);
+            orders.push(10 + idx as i64);
+        }
+        m += 1;
+
+        for rep in 0..3 {
+            for k in 0..bid_prices.len() {
+                ts.push(m);
+                snap.push(false);
+                nb.push(1);
+                na.push(1);
+                px.push(bid_prices[k]);
+                qty.push(0);
+                orders.push(0);
+                px.push(ask_prices[k]);
+                qty.push(0);
+                orders.push(0);
+                m += 1;
+            }
+            if rep < 2 {
+                ts.push(m);
+                snap.push(true);
+                nb.push(bid_prices.len() as i64);
+                na.push(ask_prices.len() as i64);
+                for (idx, &p) in bid_prices.iter().enumerate() {
+                    px.push(p);
+                    qty.push(base_qty + 20 + idx as i64);
+                    orders.push(2 + idx as i64);
+                }
+                for (idx, &p) in ask_prices.iter().enumerate() {
+                    px.push(p);
+                    qty.push(base_qty + 120 + idx as i64);
+                    orders.push(12 + idx as i64);
+                }
+                m += 1;
+            }
+        }
+    }
+    let batch = Batch::new_grouped(
+        vec![
+            ("ts", Column::Int64(ts)),
+            ("is_snapshot", Column::Bool(snap)),
+        ],
+        vec![("bids", -1, nb), ("asks", 1, na)],
+        vec![
+            (
+                "price",
+                Column::Fixed64 {
+                    values: px,
+                    scale: 0,
+                },
+            ),
+            (
+                "qty",
+                Column::Fixed64 {
+                    values: qty,
+                    scale: 0,
+                },
+            ),
+            ("orders", Column::Int64(orders)),
+        ],
+    )
+    .unwrap();
+    let schema = Schema::book_with_values(0, 0, &["orders"])
+        .unwrap()
+        .with_block_size(25);
+    let mut w = Writer::create_memory(&schema).unwrap();
+    w.write_batch(&batch).unwrap();
+    let f = File::from_bytes(w.finish_into_vec().unwrap()).unwrap();
+    let r = f.replay(1).unwrap();
+    assert!(r.num_blocks() >= 2);
+    let (mut saw_u32, mut saw_i64) = (false, false);
+    for blk in r.blocks() {
+        let v0 = blk.value[0].unwrap();
+        let v1 = blk.value[1].unwrap();
+        match v0.piece {
+            Sizes::U32(_) => saw_u32 = true,
+            Sizes::I64(_) => saw_i64 = true,
+        }
+        let ix: Vec<usize> = match blk.index {
+            Indexes::U16(s) => s.iter().map(|&k| k as usize).collect(),
+            Indexes::U32(s) => s.iter().map(|&k| k as usize).collect(),
+        };
+        let mut st = StepV::start(&blk, Vec::new()).unwrap();
+        let mut plain: Vec<[i64; 2]> = (0..blk.levels)
+            .map(|k| {
+                let s0 = k as i32 - blk.levels as i32 - 1;
+                [v0.at(s0), v1.at(s0)]
+            })
+            .collect();
+        let (mut row, mut ci) = (0usize, 0usize);
+        for (g, &gr) in blk.group_rows.iter().enumerate() {
+            for _ in 0..gr {
+                let q = v0.at(row as i32);
+                let o = v1.at(row as i32);
+                st.step(ix[row], q > 0, row);
+                plain[ix[row]] = [q, o];
+                let pb = (0..blk.bid_levels)
+                    .find(|&k| plain[k][0] > 0)
+                    .unwrap_or(blk.levels);
+                let pa = (blk.bid_levels..blk.levels)
+                    .find(|&k| plain[k][0] > 0)
+                    .unwrap_or(blk.levels);
+                assert_eq!((st.bid, st.ask), (pb, pa));
+                let want_bq = if pb < blk.levels { plain[pb][0] } else { 0 };
+                let want_aq = if pa < blk.levels { plain[pa][0] } else { 0 };
+                assert_eq!((v0.at(st.bid_src), v0.at(st.ask_src)), (want_bq, want_aq));
+                row += 1;
+            }
+            let c0 = ci;
+            while ci < blk.clear_group.len() && blk.clear_group[ci] as usize == g {
+                plain[blk.clear_index[ci] as usize] = [0, 0];
+                ci += 1;
+            }
+            if ci > c0 {
+                st.clear(&blk.clear_index[c0..ci]);
+            }
+        }
+    }
+    assert!(
+        saw_u32 && saw_i64,
+        "StepV test must cover both Sizes::U32 and Sizes::I64 blocks"
+    );
+
+    // 2. Direct Step64 negative-i64 walk trap: negative values (<= 0) MUST NOT be treated as resting
+    //    at any lane inside an 8-wide chunk or in the tail.
+    let bid_levels = 27usize; // 27 = 3*8 + 3 tail
+    let levels = 54usize;
+    let mut book = vec![0i64; levels + 1];
+    // Populate bids with negative values in every chunk and tail, with only index 0 and index 25 resting (> 0).
+    for (k, slot) in book.iter_mut().enumerate().take(bid_levels).skip(1) {
+        *slot = match k % 4 {
+            0 => -1,
+            1 => i64::MIN,
+            2 => -999_999,
+            _ => 0,
+        };
+    }
+    book[0] = 50;
+    book[25] = 77;
+    // Populate asks with negative values everywhere (no resting ask after index bid_levels is wiped).
+    for (k, slot) in book.iter_mut().enumerate().take(levels).skip(bid_levels) {
+        *slot = -((k as i64) + 1);
+    }
+    book[bid_levels] = 100;
+
+    let mut st64 = Step64 {
+        book,
+        bid: 0,
+        ask: bid_levels,
+        bid_size: 50,
+        ask_size: 100,
+        bid_levels,
+        levels,
+    };
+    // Wiping bid 0 with negative size (-5) must walk past all negative chunks to bid 25 (size 77).
+    st64.step(0, -5);
+    assert_eq!((st64.bid, st64.bid_size), (25, 77));
+    // Wiping bid 25 with 0 must skip trailing negative index 26 and reach empty sentinel `levels`.
+    st64.step(25, 0);
+    assert_eq!((st64.bid, st64.bid_size), (levels, 0));
+    // Wiping ask `bid_levels` must skip all negative asks and reach empty sentinel `levels`.
+    st64.step(bid_levels, i64::MIN);
+    assert_eq!((st64.ask, st64.ask_size), (levels, 0));
+}

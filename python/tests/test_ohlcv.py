@@ -358,3 +358,119 @@ def test_ohlcv_override_ts_and_errors(tmp_path):
     p2.write_bytes(bytes(raw))
     with pytest.raises(aura.AuraError):
         aura.ohlcv(p2, "1s", price="price", qty="qty", verify_crc=True)
+
+
+def test_ohlcv_ooo_adversarial_restart_overlap_and_edge_cases(tmp_path):
+    """Regression & trap tests for O(B log B) OOO hash table, compact->full restart, globally overlapping
+    monotonic blocks, float cancellation order, i128 volume overflow, Markstein FMA exactness, and inline where=."""
+    import decimal
+
+    rng = np.random.default_rng(777)
+    base = 1_767_225_600_000_000
+
+    # 1. Reverse-sorted OOO cliff (12,000 distinct bars in i64 and raw f64)
+    n_rev = 12_000
+    ts_rev = base + np.arange(n_rev - 1, -1, -1, dtype=np.int64) * 1_000_000
+    px_rev = rng.integers(1000, 9999, size=n_rev, dtype=np.int64)
+    qt_rev = rng.integers(1, 500, size=n_rev, dtype=np.int64)
+    p_rev = tmp_path / "rev.aura"
+    aura.write(p_rev, {"ts": ts_rev, "price": px_rev, "qty": qt_rev}, ts="ts", block_size=4096)
+    want_rev = naive_ohlcv(ts_rev, px_rev, qt_rev, 1_000_000, is_int=True)
+    _assert_bars_match(aura.ohlcv(p_rev, "1s", price="price", qty="qty", as_float=False, threads=1), want_rev, is_int=True)
+    _assert_bars_match(aura.ohlcv(p_rev, "1s", price="price", qty="qty", as_float=False, threads=4), want_rev, is_int=True)
+
+    # 2. Late single OOO row on the final row of a multi-block monotonic stream (compact->full restart)
+    n_late = 20_000
+    ts_late = base + np.arange(n_late, dtype=np.int64) * 100_000
+    ts_late[-1] = ts_late[0] - 1  # forces earlier open_ts in bar 0 after thousands of compact bars!
+    px_late = rng.integers(100, 900, size=n_late, dtype=np.int64)
+    qt_late = rng.integers(1, 50, size=n_late, dtype=np.int64)
+    p_late = tmp_path / "late_ooo.aura"
+    aura.write(p_late, {"ts": ts_late, "price": px_late, "qty": qt_late}, ts="ts", block_size=4096)
+    want_late = naive_ohlcv(ts_late, px_late, qt_late, 1_000_000, is_int=True)
+    _assert_bars_match(aura.ohlcv(p_late, "1s", price="price", qty="qty", as_float=False, threads=1), want_late, is_int=True)
+    _assert_bars_match(aura.ohlcv(p_late, "1s", price="price", qty="qty", as_float=False, threads=4), want_late, is_int=True)
+
+    # 3. Globally overlapping monotonic blocks (each chunk monotonic, chunks overlap -> force_full re-fold)
+    ts_ov = np.concatenate([
+        base + np.arange(0, 8_000, dtype=np.int64) * 100_000,
+        base + np.arange(2_000, 10_000, dtype=np.int64) * 100_000 + 50,
+    ])
+    px_ov = rng.integers(1000, 9999, size=len(ts_ov), dtype=np.int64)
+    qt_ov = rng.integers(1, 100, size=len(ts_ov), dtype=np.int64)
+    p_ov = tmp_path / "overlap.aura"
+    aura.write(p_ov, {"ts": ts_ov, "price": px_ov, "qty": qt_ov}, ts="ts", block_size=4000)
+    want_ov = naive_ohlcv(ts_ov, px_ov, qt_ov, 1_000_000, is_int=True)
+    _assert_bars_match(aura.ohlcv(p_ov, "1s", price="price", qty="qty", as_float=False, threads=4), want_ov, is_int=True)
+
+    # 4. Float64 cancellation order in OOO stream ([1e16, -1e16, 1.0])
+    ts_c = np.array([base + 2_000_000, base + 3_000_000, base + 2_000_001, base + 1_000_000, base + 2_000_002], dtype=np.int64)
+    px_c = np.array([10.0, 20.0, 11.0, 5.0, 12.0]) + 1e-12
+    qt_c = np.array([1e16, 2.0, -1e16, 7.0, 1.0])
+    p_c = tmp_path / "cancel.aura"
+    aura.write(p_c, {"ts": ts_c, "price": px_c, "qty": qt_c}, ts="ts", block_size=64)
+    got_c = aura.ohlcv(p_c, "1s", price="price", qty="qty", as_float=True, threads=1)
+    assert got_c["volume"].tolist() == [7.0, 1.0, 2.0]
+
+    # 5. i128 volume overflow: succeeds as exact double in f64 mode, raises overflow in int64 ticks mode
+    n_bv = 5000
+    p_bv = tmp_path / "bigvol.aura"
+    aura.write(
+        p_bv,
+        {
+            "ts": np.full(n_bv, base, dtype=np.int64),
+            "price": np.full(n_bv, 1000, dtype=np.int64),
+            "qty": np.full(n_bv, 10**16, dtype=np.int64),
+        },
+        ts="ts",
+        block_size=1024,
+    )
+    got_bv_f = aura.ohlcv(p_bv, "1s", price="price", qty="qty", as_float=True, threads=4)
+    assert got_bv_f["volume"][0] == pytest.approx(5000.0 * 1e16, rel=1e-15)
+    with pytest.raises(aura.AuraError):
+        aura.ohlcv(p_bv, "1s", price="price", qty="qty", as_float=False, threads=4)
+
+    # 6. Bit-exact Markstein FMA ticks -> double across +-2^51 boundaries and scale 6 / 8
+    edge_ticks = np.array([
+        0, 1, -1, 5, -5, 123456789, -123456789,
+        (1 << 51) - 1, (1 << 51), (1 << 51) + 1,
+        -(1 << 51) + 1, -(1 << 51), -(1 << 51) - 1,
+        (1 << 52) + 3, -(1 << 52) - 3,
+    ], dtype=np.int64)
+    p_fma = tmp_path / "fma.aura"
+    aura.write(p_fma, pa.table({
+        "ts": pa.array(base + np.arange(len(edge_ticks), dtype=np.int64) * 1_000_000, type=pa.timestamp("us")),
+        "price": pa.array([decimal.Decimal(int(x)) / decimal.Decimal(10**6) for x in edge_ticks], type=pa.decimal128(18, 6)),
+        "qty": pa.array([decimal.Decimal(int(x)) / decimal.Decimal(10**8) for x in edge_ticks], type=pa.decimal128(18, 8)),
+    }))
+    got_fma = aura.ohlcv(p_fma, "1s", price="price", qty="qty", as_float=True, threads=1)
+    want_px = edge_ticks.astype(np.float64) / 1e6
+    want_qt = edge_ticks.astype(np.float64) / 1e8
+    np.testing.assert_array_equal(got_fma["open"].view(np.uint64), want_px.view(np.uint64))
+    np.testing.assert_array_equal(got_fma["volume"].view(np.uint64), want_qt.view(np.uint64))
+
+    # 7. Inline where= (constant-dict 100%, empty 0%, multi-predicate STR+BOOL+INT, float fallback, CRC check)
+    nw = 16_000
+    ts_w = base + np.arange(nw, dtype=np.int64) * 50_000
+    px_w = rng.integers(100, 500, size=nw, dtype=np.int64)
+    qt_w = rng.integers(1, 50, size=nw, dtype=np.int64)
+    sym_w = np.array(["BTC", "ETH", "SOL", "LTC"], dtype=object)[rng.integers(0, 4, size=nw)]
+    exch_w = np.full(nw, "bybit", dtype=object)
+    side_w = (rng.integers(0, 2, size=nw) == 0)
+    uid_w = rng.integers(0, 4, size=nw, dtype=np.int64)
+    p_w = tmp_path / "where_inline.aura"
+    aura.write(p_w, {"ts": ts_w, "price": px_w, "qty": qt_w, "sym": sym_w, "exch": exch_w, "side": side_w, "uid": uid_w},
+               ts="ts", block_size=4096)
+    _assert_bars_match(
+        aura.ohlcv(p_w, "1s", price="price", qty="qty", where={"exch": "bybit"}, as_float=False, threads=4),
+        naive_ohlcv(ts_w, px_w, qt_w, 1_000_000, is_int=True),
+        is_int=True,
+    )
+    assert len(aura.ohlcv(p_w, "1s", price="price", qty="qty", where={"sym": "MISSING"}, threads=4)["ts"]) == 0
+    m_all = (sym_w == "BTC") & side_w & ((uid_w == 1) | (uid_w == 3))
+    _assert_bars_match(
+        aura.ohlcv(p_w, "1s", price="price", qty="qty", where={"sym": "BTC", "side": True, "uid": [1, 3]},
+                   as_float=False, threads=4),
+        naive_ohlcv(ts_w, px_w, qt_w, 1_000_000, mask=m_all, is_int=True),
+        is_int=True,
+    )

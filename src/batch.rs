@@ -1,4 +1,6 @@
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 
 use crate::error::{Error, Result};
 use crate::ffi;
@@ -105,21 +107,53 @@ impl Column {
     /// assert_eq!(c.str_at(2), Some("ES"));
     /// ```
     pub fn strings<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Self {
-        let mut index: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+        let iter = values.into_iter();
+        let (lo, _) = iter.size_hint();
+        let hasher = RandomState::new();
+        let mut table: Vec<u32> = vec![0; 16]; // 0 = empty; otherwise dict_index + 1
+        let mut mask: usize = 15;
         let mut dict: Vec<String> = Vec::new();
-        let ids = values
-            .into_iter()
-            .map(|v| {
-                let v = v.as_ref();
-                if let Some(&id) = index.get(v) {
-                    return id;
+        let mut hashes: Vec<u64> = Vec::new();
+        let mut ids: Vec<i32> = Vec::with_capacity(lo);
+
+        for v in iter {
+            let s = v.as_ref();
+            let hv = hasher.hash_one(s);
+
+            let mut slot = (hv as usize) & mask;
+            let id = loop {
+                let entry = table[slot];
+                if entry == 0 {
+                    let idx = dict.len();
+                    let id = i32::try_from(idx).expect("more than 2^31 distinct strings");
+                    dict.push(s.to_owned());
+                    hashes.push(hv);
+                    if (dict.len() + 1) * 2 > table.len() {
+                        let new_cap = table.len() * 2;
+                        let new_mask = new_cap - 1;
+                        let mut new_table = vec![0u32; new_cap];
+                        for (di, &dh) in hashes.iter().enumerate() {
+                            let mut ns = (dh as usize) & new_mask;
+                            while new_table[ns] != 0 {
+                                ns = (ns + 1) & new_mask;
+                            }
+                            new_table[ns] = (di + 1) as u32;
+                        }
+                        table = new_table;
+                        mask = new_mask;
+                    } else {
+                        table[slot] = (idx + 1) as u32;
+                    }
+                    break id;
                 }
-                let id = i32::try_from(dict.len()).expect("more than 2^31 distinct strings");
-                index.insert(v.to_owned(), id);
-                dict.push(v.to_owned());
-                id
-            })
-            .collect();
+                let idx = (entry - 1) as usize;
+                if hashes[idx] == hv && dict[idx].as_str() == s {
+                    break idx as i32;
+                }
+                slot = (slot + 1) & mask;
+            };
+            ids.push(id);
+        }
         Column::Str { ids, dict }
     }
 

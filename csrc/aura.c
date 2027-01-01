@@ -53,8 +53,8 @@
 #endif
 #define AURA_VARIANT avx2
 #include "core/decode_names.h"
-#include "core/predictors.c"
 #include "core/simd.c"
+#include "core/predictors.c"
 #include "core/lane_decode.c"
 #include "core/book_replay.c"
 #include "core/block_decode.c"

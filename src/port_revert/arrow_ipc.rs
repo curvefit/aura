@@ -461,6 +461,9 @@ fn diff_patches(
     out: &mut Vec<(usize, usize, Vec<u8>)>,
 ) {
     let n = orig.len().min(rebuilt.len());
+    if rebuilt[..n] == orig[..n] {
+        return;
+    }
     let mut i = 0usize;
     while i < n {
         if rebuilt[i] == orig[i] {
@@ -473,6 +476,380 @@ fn diff_patches(
         }
         out.push((batch_idx, start, orig[start..i].to_vec()));
     }
+}
+
+/// Whether `slice` encodes an all-valid validity bitmap for `nbits` rows (empty slice = all valid).
+fn bitmap_all_valid(slice: &[u8], nbits: usize) -> bool {
+    if nbits == 0 || slice.is_empty() {
+        return true;
+    }
+    let nbytes = nbits.div_ceil(8);
+    if slice.len() < nbytes {
+        return false;
+    }
+    let full = nbits / 8;
+    if !slice[..full].iter().all(|&b| b == 0xFF) {
+        return false;
+    }
+    let rem = nbits & 7;
+    if rem != 0 {
+        let mask = (1u8 << rem) - 1;
+        if (slice[full] & mask) != mask {
+            return false;
+        }
+    }
+    true
+}
+
+/// Map each column index `ci` to the indices in `descs` for buffer roles `0..=4` in `O(C)` time.
+fn index_col_bufs(ncols: usize, descs: &[BufDesc]) -> Vec<[Option<usize>; 5]> {
+    let mut idx = vec![[None; 5]; ncols];
+    for (di, d) in descs.iter().enumerate() {
+        let ci = d.col_idx as usize;
+        if ci < ncols && (d.role as usize) < 5 {
+            idx[ci][d.role as usize] = Some(di);
+        }
+    }
+    idx
+}
+
+/// Check whether every batch has zero nulls and well-formed contiguous buffers so canonical
+/// batch bodies can be predicted directly without a trial Aura encode + decode pass.
+fn can_direct_canonical(
+    fields: &[IpcField],
+    segments: &[Segment],
+    orig_bodies: &[&[u8]],
+    col_bufs_all: &[Vec<[Option<usize>; 5]>],
+) -> bool {
+    let mut bi = 0usize;
+    for seg in segments {
+        let Segment::BatchBody {
+            batch_rows,
+            body_len,
+            buffers,
+        } = seg
+        else {
+            continue;
+        };
+        let orig_body = orig_bodies[bi];
+        let col_bufs = &col_bufs_all[bi];
+        bi += 1;
+        if *batch_rows == 0 || *body_len != orig_body.len() {
+            return false;
+        }
+        for d in buffers {
+            if d.offset + d.length > *body_len {
+                return false;
+            }
+            if d.role == 5 {
+                continue;
+            }
+            let ci = d.col_idx as usize;
+            if ci >= fields.len() {
+                return false;
+            }
+            let slice = &orig_body[d.offset..d.offset + d.length];
+            match d.role {
+                0 => {
+                    if !bitmap_all_valid(slice, *batch_rows) {
+                        return false;
+                    }
+                }
+                1 => match fields[ci].buf_layout {
+                    BufLayout::Bool => {
+                        if slice.len() < batch_rows.div_ceil(8) {
+                            return false;
+                        }
+                    }
+                    BufLayout::Fixed(eb) => {
+                        if slice.len() < batch_rows.saturating_mul(eb) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                },
+                2 => {
+                    let need = (batch_rows + 1).saturating_mul(4);
+                    if slice.len() < need {
+                        return false;
+                    }
+                    let mut prev = i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                    if prev < 0 {
+                        return false;
+                    }
+                    for k in 1..=*batch_rows {
+                        let o = 4 * k;
+                        let v = i32::from_le_bytes([
+                            slice[o],
+                            slice[o + 1],
+                            slice[o + 2],
+                            slice[o + 3],
+                        ]);
+                        if v < prev {
+                            return false;
+                        }
+                        prev = v;
+                    }
+                    if let Some(di) = col_bufs[ci][4] {
+                        if (prev as usize) > buffers[di].length {
+                            return false;
+                        }
+                    }
+                }
+                3 => {
+                    let need = (batch_rows + 1).saturating_mul(8);
+                    if slice.len() < need {
+                        return false;
+                    }
+                    let mut prev = i64::from_le_bytes(slice[..8].try_into().unwrap());
+                    if prev < 0 {
+                        return false;
+                    }
+                    for k in 1..=*batch_rows {
+                        let o = 8 * k;
+                        let v = i64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
+                        if v < prev {
+                            return false;
+                        }
+                        prev = v;
+                    }
+                    if let Some(di) = col_bufs[ci][4] {
+                        if (prev as usize) > buffers[di].length {
+                            return false;
+                        }
+                    }
+                }
+                4 => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Fast zero-copy check: returns `true` iff `reconstruct_batch_body_direct` would produce a byte
+/// buffer identical to `orig_body` (zero patches), avoiding a full `body_len` allocation and copy
+/// on clean Arrow IPC batches. Falls back to `reconstruct_batch_body_direct` + `diff_patches` if
+/// buffers overlap/are unsorted, offsets are rebased (`first != 0`), or any trailing/padding byte
+/// is non-zero.
+fn is_canonical_direct_exact(
+    fields: &[IpcField],
+    orig_body: &[u8],
+    batch_rows: usize,
+    body_len: usize,
+    buffers: &[BufDesc],
+    col_bufs: &[[Option<usize>; 5]],
+) -> bool {
+    let mut cursor = 0usize;
+    for d in buffers {
+        if d.length == 0 {
+            continue;
+        }
+        if d.offset < cursor {
+            return false;
+        }
+        if orig_body[cursor..d.offset].iter().any(|&b| b != 0) {
+            return false;
+        }
+        cursor = d.offset + d.length;
+        if d.role == 5 {
+            if d.verbatim.len() < d.length {
+                return false;
+            }
+            continue;
+        }
+        let ci = d.col_idx as usize;
+        let orig_slice = &orig_body[d.offset..d.offset + d.length];
+        match d.role {
+            0 => {
+                // `can_direct_canonical` already verified the first `batch_rows` bits are 1.
+                // Verify unused trailing bits in the last byte and any padding bytes are 0.
+                let nbytes = batch_rows.div_ceil(8);
+                let rem = batch_rows & 7;
+                if rem != 0 {
+                    let mask = (1u8 << rem) - 1;
+                    if orig_slice[batch_rows / 8] != mask {
+                        return false;
+                    }
+                }
+                if orig_slice[nbytes..].iter().any(|&b| b != 0) {
+                    return false;
+                }
+            }
+            1 => match fields[ci].buf_layout {
+                BufLayout::Bool => {
+                    let nbytes = batch_rows.div_ceil(8);
+                    let rem = batch_rows & 7;
+                    if rem != 0 {
+                        let mask = (1u8 << rem) - 1;
+                        if (orig_slice[batch_rows / 8] & !mask) != 0 {
+                            return false;
+                        }
+                    }
+                    if orig_slice[nbytes..].iter().any(|&b| b != 0) {
+                        return false;
+                    }
+                }
+                BufLayout::Fixed(eb) => {
+                    if orig_slice[batch_rows * eb..].iter().any(|&b| b != 0) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            },
+            2 => {
+                let first = i32::from_le_bytes([
+                    orig_slice[0],
+                    orig_slice[1],
+                    orig_slice[2],
+                    orig_slice[3],
+                ]);
+                if first != 0 {
+                    return false;
+                }
+                let used = (batch_rows + 1) * 4;
+                if orig_slice[used..].iter().any(|&b| b != 0) {
+                    return false;
+                }
+            }
+            3 => {
+                let first = i64::from_le_bytes(orig_slice[..8].try_into().unwrap());
+                if first != 0 {
+                    return false;
+                }
+                let used = (batch_rows + 1) * 8;
+                if orig_slice[used..].iter().any(|&b| b != 0) {
+                    return false;
+                }
+            }
+            4 => {
+                let (b0, b1) = if let Some(odi) = col_bufs[ci][2] {
+                    let od = &buffers[odi];
+                    let os = &orig_body[od.offset..od.offset + od.length];
+                    let first = i32::from_le_bytes([os[0], os[1], os[2], os[3]]) as usize;
+                    let lo = batch_rows * 4;
+                    let last =
+                        i32::from_le_bytes([os[lo], os[lo + 1], os[lo + 2], os[lo + 3]]) as usize;
+                    (first, last)
+                } else if let Some(odi) = col_bufs[ci][3] {
+                    let od = &buffers[odi];
+                    let os = &orig_body[od.offset..od.offset + od.length];
+                    let first = i64::from_le_bytes(os[..8].try_into().unwrap()) as usize;
+                    let lo = batch_rows * 8;
+                    let last = i64::from_le_bytes(os[lo..lo + 8].try_into().unwrap()) as usize;
+                    (first, last)
+                } else {
+                    (0, 0)
+                };
+                if b0 != 0 || b1 > orig_slice.len() {
+                    return false;
+                }
+                if orig_slice[b1..].iter().any(|&b| b != 0) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    orig_body[cursor..body_len].iter().all(|&b| b == 0)
+}
+
+/// Mirror `reconstruct_batch_body` byte-for-byte directly from non-null Arrow IPC input buffers
+/// so trailing bitmap bits, inter-buffer padding, intra-buffer padding, and tail bytes past
+/// `b1 - b0` are zeroed identically to an Aura round-trip before computing `diff_patches`.
+fn reconstruct_batch_body_direct(
+    fields: &[IpcField],
+    orig_body: &[u8],
+    batch_rows: usize,
+    body_len: usize,
+    buffers: &[BufDesc],
+    col_bufs: &[[Option<usize>; 5]],
+) -> Vec<u8> {
+    let mut body = vec![0u8; body_len];
+    for d in buffers {
+        if d.role == 5 {
+            let n = d.length.min(d.verbatim.len());
+            body[d.offset..d.offset + n].copy_from_slice(&d.verbatim[..n]);
+            continue;
+        }
+        if d.length == 0 {
+            continue;
+        }
+        let ci = d.col_idx as usize;
+        let orig_slice = &orig_body[d.offset..d.offset + d.length];
+        let dst = &mut body[d.offset..d.offset + d.length];
+        match d.role {
+            0 => {
+                fill_all_valid_bitmap(batch_rows, dst);
+            }
+            1 => match fields[ci].buf_layout {
+                BufLayout::Bool => {
+                    slice_bitmap(orig_slice, 0, batch_rows, dst);
+                }
+                BufLayout::Fixed(eb) => {
+                    let n = dst.len().min(batch_rows * eb);
+                    dst[..n].copy_from_slice(&orig_slice[..n]);
+                }
+                _ => {}
+            },
+            2 => {
+                let first = i32::from_le_bytes([
+                    orig_slice[0],
+                    orig_slice[1],
+                    orig_slice[2],
+                    orig_slice[3],
+                ]);
+                for k in 0..=batch_rows {
+                    let pos = k * 4;
+                    if pos + 4 <= dst.len() {
+                        let v = i32::from_le_bytes([
+                            orig_slice[pos],
+                            orig_slice[pos + 1],
+                            orig_slice[pos + 2],
+                            orig_slice[pos + 3],
+                        ]);
+                        dst[pos..pos + 4].copy_from_slice(&(v - first).to_le_bytes());
+                    }
+                }
+            }
+            3 => {
+                let first = i64::from_le_bytes(orig_slice[..8].try_into().unwrap());
+                for k in 0..=batch_rows {
+                    let pos = k * 8;
+                    if pos + 8 <= dst.len() {
+                        let v = i64::from_le_bytes(orig_slice[pos..pos + 8].try_into().unwrap());
+                        dst[pos..pos + 8].copy_from_slice(&(v - first).to_le_bytes());
+                    }
+                }
+            }
+            4 => {
+                let (b0, b1) = if let Some(odi) = col_bufs[ci][2] {
+                    let od = &buffers[odi];
+                    let os = &orig_body[od.offset..od.offset + od.length];
+                    let first = i32::from_le_bytes([os[0], os[1], os[2], os[3]]) as usize;
+                    let lo = batch_rows * 4;
+                    let last =
+                        i32::from_le_bytes([os[lo], os[lo + 1], os[lo + 2], os[lo + 3]]) as usize;
+                    (first, last)
+                } else if let Some(odi) = col_bufs[ci][3] {
+                    let od = &buffers[odi];
+                    let os = &orig_body[od.offset..od.offset + od.length];
+                    let first = i64::from_le_bytes(os[..8].try_into().unwrap()) as usize;
+                    let lo = batch_rows * 8;
+                    let last = i64::from_le_bytes(os[lo..lo + 8].try_into().unwrap()) as usize;
+                    (first, last)
+                } else {
+                    (0, 0)
+                };
+                let n = b1.saturating_sub(b0).min(dst.len());
+                if n > 0 {
+                    dst[..n].copy_from_slice(&orig_slice[b0..b0 + n]);
+                }
+            }
+            _ => {}
+        }
+    }
+    body
 }
 
 /// Write Arrow IPC batches directly via Aura's C typed writer, then reconstruct each batch body
@@ -761,8 +1138,20 @@ pub(crate) fn port_arrow_ipc(
         })
         .collect();
 
-    // First pass: write columns into a temporary Aura file in memory (no attachment yet) so we can
-    // read back exact Aura buffers and compute minimal byte patches against each original batch body!
+    // Move buffer descriptors once into segments (eliminating redundant deep clones) and build
+    // an O(C) per-column descriptor index per batch.
+    let mut orig_bodies: Vec<&[u8]> = Vec::with_capacity(batches_raw.len());
+    let mut col_bufs_all: Vec<Vec<[Option<usize>; 5]>> = Vec::with_capacity(batches_raw.len());
+    let mut batches_iter = batches_raw.into_iter();
+    for seg in &mut segments {
+        if let Segment::BatchBody { buffers, .. } = seg {
+            let (_, ob, descs) = batches_iter.next().unwrap();
+            orig_bodies.push(ob);
+            col_bufs_all.push(index_col_bufs(fields.len(), &descs));
+            *buffers = descs;
+        }
+    }
+
     let build_aura = |att: Option<&[u8]>, env_opt: Option<&RevertEnvelope>| -> Result<Vec<u8>> {
         let mut w = Writer::open_memory(&opts.write)?;
         if let Some(env) = env_opt {
@@ -771,7 +1160,20 @@ pub(crate) fn port_arrow_ipc(
         // the columns, for a source without rows
         let no_rows: Vec<_> = specs.iter().map(|_| ffi::AuraArrayIn::EMPTY).collect();
         w.write_arrays(&specs, &no_rows, 0)?;
-        for &(batch_rows, orig_body, ref descs) in &batches_raw {
+        let mut bi = 0usize;
+        for seg in &segments {
+            let Segment::BatchBody {
+                batch_rows,
+                buffers: descs,
+                ..
+            } = seg
+            else {
+                continue;
+            };
+            let orig_body = orig_bodies[bi];
+            let col_bufs = &col_bufs_all[bi];
+            bi += 1;
+            let batch_rows = *batch_rows;
             if batch_rows == 0 {
                 continue;
             }
@@ -782,84 +1184,82 @@ pub(crate) fn port_arrow_ipc(
 
             for (ci, f) in fields.iter().enumerate() {
                 let mut arr = ffi::AuraArrayIn::EMPTY;
-                for d in descs.iter().filter(|d| d.col_idx == ci as u16) {
+                let slots = &col_bufs[ci];
+                let mut base_off = 0usize;
+                if let Some(di) = slots[0] {
+                    let d = &descs[di];
                     let slice = &orig_body[d.offset..d.offset + d.length];
-                    match d.role {
-                        0 if !slice.is_empty() => arr.validity = slice.as_ptr(),
-                        1 if !slice.is_empty() => arr.values = slice.as_ptr() as *const c_void,
-                        2 => {
-                            // If offsets[0] != 0, rebase for Aura writer.
-                            let first = if slice.len() >= 4 {
-                                i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
-                            } else {
-                                0
-                            };
-                            if first != 0 {
-                                let mut rebased = Vec::with_capacity(batch_rows + 1);
-                                for k in 0..=batch_rows {
-                                    let v = i32::from_le_bytes([
-                                        slice[4 * k],
-                                        slice[4 * k + 1],
-                                        slice[4 * k + 2],
-                                        slice[4 * k + 3],
-                                    ]);
-                                    rebased.push(v - first);
-                                }
-                                arr.offsets = rebased.as_ptr() as *const c_void;
-                                temp_offs32.push(rebased);
-                            } else {
-                                arr.offsets = slice.as_ptr() as *const c_void;
-                            }
+                    if !slice.is_empty() {
+                        arr.validity = slice.as_ptr();
+                    }
+                }
+                if let Some(di) = slots[1] {
+                    let d = &descs[di];
+                    let slice = &orig_body[d.offset..d.offset + d.length];
+                    if !slice.is_empty() {
+                        arr.values = slice.as_ptr() as *const c_void;
+                    }
+                }
+                if let Some(di) = slots[2] {
+                    let d = &descs[di];
+                    let slice = &orig_body[d.offset..d.offset + d.length];
+                    let first = if slice.len() >= 4 {
+                        i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
+                    } else {
+                        0
+                    };
+                    base_off = first as usize;
+                    if first != 0 {
+                        let mut rebased = Vec::with_capacity(batch_rows + 1);
+                        for k in 0..=batch_rows {
+                            let v = i32::from_le_bytes([
+                                slice[4 * k],
+                                slice[4 * k + 1],
+                                slice[4 * k + 2],
+                                slice[4 * k + 3],
+                            ]);
+                            rebased.push(v - first);
                         }
-                        3 => {
-                            arr.flags |= ffi::AURA_IN_OFFSETS64;
-                            let first = if slice.len() >= 8 {
-                                i64::from_le_bytes(slice[..8].try_into().unwrap())
-                            } else {
-                                0
-                            };
-                            if first != 0 {
-                                let mut rebased = Vec::with_capacity(batch_rows + 1);
-                                for k in 0..=batch_rows {
-                                    let v = i64::from_le_bytes(
-                                        slice[8 * k..8 * k + 8].try_into().unwrap(),
-                                    );
-                                    rebased.push(v - first);
-                                }
-                                arr.offsets = rebased.as_ptr() as *const c_void;
-                                temp_offs64.push(rebased);
-                            } else {
-                                arr.offsets = slice.as_ptr() as *const c_void;
-                            }
+                        arr.offsets = rebased.as_ptr() as *const c_void;
+                        temp_offs32.push(rebased);
+                    } else {
+                        arr.offsets = slice.as_ptr() as *const c_void;
+                    }
+                }
+                if let Some(di) = slots[3] {
+                    let d = &descs[di];
+                    let slice = &orig_body[d.offset..d.offset + d.length];
+                    arr.flags |= ffi::AURA_IN_OFFSETS64;
+                    let first = if slice.len() >= 8 {
+                        i64::from_le_bytes(slice[..8].try_into().unwrap())
+                    } else {
+                        0
+                    };
+                    base_off = first as usize;
+                    if first != 0 {
+                        let mut rebased = Vec::with_capacity(batch_rows + 1);
+                        for k in 0..=batch_rows {
+                            let v = i64::from_le_bytes(slice[8 * k..8 * k + 8].try_into().unwrap());
+                            rebased.push(v - first);
                         }
-                        4 => {
-                            // Find base offset if offsets[0] != 0.
-                            let base_off: usize = descs
-                                .iter()
-                                .find(|x| x.col_idx == ci as u16 && (x.role == 2 || x.role == 3))
-                                .map(|od| {
-                                    let os = &orig_body[od.offset..od.offset + od.length];
-                                    if od.role == 2 && os.len() >= 4 {
-                                        i32::from_le_bytes([os[0], os[1], os[2], os[3]]) as usize
-                                    } else if od.role == 3 && os.len() >= 8 {
-                                        i64::from_le_bytes(os[..8].try_into().unwrap()) as usize
-                                    } else {
-                                        0
-                                    }
-                                })
-                                .unwrap_or(0);
-                            if base_off > 0 && base_off <= slice.len() {
-                                let sub = slice[base_off..].to_vec();
-                                arr.values = sub.as_ptr() as *const c_void;
-                                temp_data.push(sub);
-                            } else if !slice.is_empty() {
-                                arr.values = slice.as_ptr() as *const c_void;
-                            } else {
-                                // Non-null dummy pointer for empty string buffer
-                                arr.values = b"".as_ptr() as *const c_void;
-                            }
-                        }
-                        _ => {}
+                        arr.offsets = rebased.as_ptr() as *const c_void;
+                        temp_offs64.push(rebased);
+                    } else {
+                        arr.offsets = slice.as_ptr() as *const c_void;
+                    }
+                }
+                if let Some(di) = slots[4] {
+                    let d = &descs[di];
+                    let slice = &orig_body[d.offset..d.offset + d.length];
+                    if base_off > 0 && base_off <= slice.len() {
+                        let sub = slice[base_off..].to_vec();
+                        arr.values = sub.as_ptr() as *const c_void;
+                        temp_data.push(sub);
+                    } else if !slice.is_empty() {
+                        arr.values = slice.as_ptr() as *const c_void;
+                    } else {
+                        // Non-null dummy pointer for empty string buffer
+                        arr.values = b"".as_ptr() as *const c_void;
                     }
                 }
                 if f.buf_layout == BufLayout::Null {
@@ -880,43 +1280,47 @@ pub(crate) fn port_arrow_ipc(
         w.finish_into_vec()
     };
 
-    // Move buffer descriptors into segments while retaining original bodies for diffing.
-    let mut orig_bodies: Vec<&[u8]> = Vec::with_capacity(batches_raw.len());
-    let mut batch_idx = 0usize;
-    let mut seg_descs: Vec<Vec<BufDesc>> = Vec::with_capacity(batches_raw.len());
-    for seg in &mut segments {
-        if let Segment::BatchBody { buffers, .. } = seg {
-            let (_, ob, ref descs) = batches_raw[batch_idx];
-            orig_bodies.push(ob);
-            let cloned: Vec<BufDesc> = descs
-                .iter()
-                .map(|d| BufDesc {
-                    col_idx: d.col_idx,
-                    role: d.role,
-                    offset: d.offset,
-                    length: d.length,
-                    verbatim: d.verbatim.clone(),
-                })
-                .collect();
-            *buffers = cloned
-                .iter()
-                .map(|d| BufDesc {
-                    col_idx: d.col_idx,
-                    role: d.role,
-                    offset: d.offset,
-                    length: d.length,
-                    verbatim: d.verbatim.clone(),
-                })
-                .collect();
-            seg_descs.push(cloned);
-            batch_idx += 1;
+    // Compute exact sparse patches against canonical reconstructed batch bodies.
+    // On non-null well-formed batches, mirror `reconstruct_batch_body` directly in one pass
+    // (skipping the redundant trial Aura encode + full decode). Nullable batches keep the trial
+    // fallback so no assumption is made about decoded null-slot bytes.
+    let patches = if can_direct_canonical(&fields, &segments, &orig_bodies, &col_bufs_all) {
+        let mut patches = Vec::new();
+        let mut bi = 0usize;
+        for seg in &segments {
+            if let Segment::BatchBody {
+                batch_rows,
+                body_len,
+                buffers,
+            } = seg
+            {
+                if !is_canonical_direct_exact(
+                    &fields,
+                    orig_bodies[bi],
+                    *batch_rows,
+                    *body_len,
+                    buffers,
+                    &col_bufs_all[bi],
+                ) {
+                    let rebuilt = reconstruct_batch_body_direct(
+                        &fields,
+                        orig_bodies[bi],
+                        *batch_rows,
+                        *body_len,
+                        buffers,
+                        &col_bufs_all[bi],
+                    );
+                    diff_patches(bi, &rebuilt, orig_bodies[bi], &mut patches);
+                }
+                bi += 1;
+            }
         }
-    }
-
-    // Build trial Aura file (without attachment) to read back canonical Arrow buffers and compute exact sparse patches.
-    let trial_bytes = build_aura(None, None)?;
-    let trial_file = File::from_bytes(trial_bytes)?;
-    let patches = compute_ipc_patches(&trial_file, &segments, &orig_bodies)?;
+        patches
+    } else {
+        let trial_bytes = build_aura(None, None)?;
+        let trial_file = File::from_bytes(trial_bytes)?;
+        compute_ipc_patches(&trial_file, &segments, &orig_bodies)?
+    };
 
     // Encode Arrow IPC recipe + patch exceptions.
     let mut recipe = Vec::new();
@@ -1017,14 +1421,14 @@ impl Drop for ReadArrowResult {
     }
 }
 
-fn reconstruct_batch_body(
+fn reconstruct_batch_body_into(
     res: &ReadArrowResult,
     row0: usize,
     batch_rows: usize,
-    body_len: usize,
     buffers: &[BufDesc],
-) -> Result<Vec<u8>> {
-    let mut body = vec![0u8; body_len];
+    body: &mut [u8],
+) -> Result<()> {
+    let body_len = body.len();
     let ncols = res.ncolumns() as usize;
     for d in buffers {
         if d.offset + d.length > body_len {
@@ -1085,6 +1489,18 @@ fn reconstruct_batch_body(
                     continue;
                 }
                 let base_off = read_offset(col, row0);
+                #[cfg(target_endian = "little")]
+                if col.offsets_width == 4 && base_off == 0 {
+                    let want = (batch_rows + 1) * 4;
+                    let n = (dst.len() & !3).min(want);
+                    if n > 0 {
+                        let src = unsafe {
+                            std::slice::from_raw_parts((col.offsets as *const u8).add(row0 * 4), n)
+                        };
+                        dst[..n].copy_from_slice(src);
+                    }
+                    continue;
+                }
                 for k in 0..=batch_rows {
                     let off = (read_offset(col, row0 + k) - base_off) as i32;
                     let pos = k * 4;
@@ -1099,6 +1515,18 @@ fn reconstruct_batch_body(
                     continue;
                 }
                 let base_off = read_offset(col, row0);
+                #[cfg(target_endian = "little")]
+                if col.offsets_width == 8 && base_off == 0 {
+                    let want = (batch_rows + 1) * 8;
+                    let n = (dst.len() & !7).min(want);
+                    if n > 0 {
+                        let src = unsafe {
+                            std::slice::from_raw_parts((col.offsets as *const u8).add(row0 * 8), n)
+                        };
+                        dst[..n].copy_from_slice(src);
+                    }
+                    continue;
+                }
                 for k in 0..=batch_rows {
                     let off = read_offset(col, row0 + k) - base_off;
                     let pos = k * 8;
@@ -1124,7 +1552,7 @@ fn reconstruct_batch_body(
             _ => {}
         }
     }
-    Ok(body)
+    Ok(())
 }
 
 fn read_offset(col: &ffi::AuraArrayOut, idx: usize) -> i64 {
@@ -1142,6 +1570,7 @@ fn compute_ipc_patches(
 ) -> Result<Vec<(usize, usize, Vec<u8>)>> {
     let res = ReadArrowResult::open(file)?;
     let mut patches = Vec::new();
+    let mut scratch = Vec::new();
     let mut row0 = 0usize;
     let mut bi = 0usize;
     for seg in segments {
@@ -1151,8 +1580,10 @@ fn compute_ipc_patches(
             buffers,
         } = seg
         {
-            let rebuilt = reconstruct_batch_body(&res, row0, *batch_rows, *body_len, buffers)?;
-            diff_patches(bi, &rebuilt, orig_bodies[bi], &mut patches);
+            scratch.clear();
+            scratch.resize(*body_len, 0);
+            reconstruct_batch_body_into(&res, row0, *batch_rows, buffers, &mut scratch)?;
+            diff_patches(bi, &scratch, orig_bodies[bi], &mut patches);
             row0 += *batch_rows;
             bi += 1;
         }
@@ -1231,7 +1662,10 @@ pub(crate) fn revert_arrow_ipc(file: &File, env: &RevertEnvelope) -> Result<Vec<
                 body_len,
                 buffers,
             } => {
-                let mut body = reconstruct_batch_body(&res, row0, *batch_rows, *body_len, buffers)?;
+                let start = out.len();
+                out.resize(start + *body_len, 0);
+                let body = &mut out[start..start + *body_len];
+                reconstruct_batch_body_into(&res, row0, *batch_rows, buffers, body)?;
                 while pi < patches.len() && patches[pi].0 == bi {
                     let (_, off, pb) = patches[pi];
                     if off + pb.len() > body.len() {
@@ -1240,7 +1674,6 @@ pub(crate) fn revert_arrow_ipc(file: &File, env: &RevertEnvelope) -> Result<Vec<
                     body[off..off + pb.len()].copy_from_slice(pb);
                     pi += 1;
                 }
-                out.extend_from_slice(&body);
                 row0 += *batch_rows;
                 bi += 1;
             }

@@ -184,12 +184,22 @@ static int check_ref_shift(uint8_t op, int shift0, int k, const int64_t *x, cons
 /* ---- Per-key state (KEY_STEP, KEY_STATE; docs/SPEC.md 5.1) ----------------------------------------------
    Interleaved series (many symbols in one table) are predicted from the same key's last row, not from the
    previous row of the table. The table lives for one block, so blocks still decode on their own. */
-#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
+#ifndef AURA_VARIANT /* types, seed counter, and encoder-only hash table: once, in the baseline pass */
 typedef struct { int64_t key, curr, prev; uint8_t used; } KeyEnt;
 typedef struct { KeyEnt *t; uint64_t cap, n; } KeyHT;
-typedef struct { int64_t key, curr; } KeyStepSlot;
-typedef struct { KeyStepSlot *s; uint8_t *used; uint64_t cap, n; } KeyStepHT;
-#endif
+
+static uint64_t g_key_seed_ctr = 0;
+
+static uint64_t key_ws_seed(WorkerScratch *ws) {
+    uint64_t seed = ws->key_hash_seed;
+    if (!seed) {
+        uint64_t c = __atomic_add_fetch(&g_key_seed_ctr, 1, __ATOMIC_RELAXED);
+        seed = hmix64((uint64_t)(uintptr_t)ws ^ (c * 0x9e3779b97f4a7c15ULL));
+        if (!seed) seed = 0x517cc1b727220a95ULL;
+        ws->key_hash_seed = seed;
+    }
+    return seed;
+}
 
 static void kht_free(KeyHT *h) { free(h->t); h->t = NULL; h->cap = h->n = 0; }
 
@@ -211,28 +221,6 @@ static int kht_grow_to(KeyHT *h, uint64_t min_cap) {
 
 static int kht_grow(KeyHT *h) { return kht_grow_to(h, 256); }
 
-static void ksht_free(KeyStepHT *h) { free(h->s); free(h->used); h->s = NULL; h->used = NULL; h->cap = h->n = 0; }
-
-static int ksht_grow(KeyStepHT *h, uint64_t min_cap) {
-    uint64_t ncap = h->cap ? h->cap * 2 : (min_cap ? min_cap : 256);
-    KeyStepSlot *ns = (KeyStepSlot *)malloc(sizeof(KeyStepSlot) * (size_t)ncap);
-    uint8_t *nu = (uint8_t *)calloc((size_t)ncap, 1);
-    if (!ns || !nu) { free(ns); free(nu); return -1; }
-    for (uint64_t j = 0; j < h->cap; j++) {
-        if (!h->used[j]) continue;
-        uint64_t q = hmix64((uint64_t)h->s[j].key) & (ncap - 1);
-        while (nu[q]) q = (q + 1) & (ncap - 1);
-        nu[q] = 1;
-        ns[q] = h->s[j];
-    }
-    free(h->s);
-    free(h->used);
-    h->s = ns;
-    h->used = nu;
-    h->cap = ncap;
-    return 0;
-}
-
 /* The entry of key (*fresh = 1 when it was just made, with curr and prev 0), or NULL without memory */
 static KeyEnt *kht_get(KeyHT *h, int64_t key, int *fresh) {
     if ((h->n + 1) * 2 > h->cap && kht_grow(h) < 0) return NULL;
@@ -242,6 +230,7 @@ static KeyEnt *kht_get(KeyHT *h, int64_t key, int *fresh) {
     if (*fresh) { h->t[q].used = 1; h->t[q].key = key; h->t[q].curr = h->t[q].prev = 0; h->n++; }
     return &h->t[q];
 }
+#endif
 
 /* Keys of a block that fit a bounded range (dictionary ids, small integer codes, ticks) index a compact flat
    array from the smallest one instead of a hash table: one load a row, no probing, no rehashing. The choice
@@ -255,17 +244,13 @@ static uint64_t key_direct_span(const int64_t *key, int64_t n, int64_t *base) {
         hi = key[t] > hi ? key[t] : hi;
     }
     uint64_t span = (uint64_t)hi - (uint64_t)lo + 1;
-    if (span == 0 || span > KEY_DIRECT_SPAN || span > 4 * (uint64_t)n + 256) return 0;
+    if (span == 0 || span > KEY_DIRECT_SPAN || ((uint64_t)n <= KEY_DIRECT_SPAN && span > 4 * (uint64_t)n + 256))
+        return 0;
     *base = lo;
     return span;
 }
 
 #ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
-static KeyEnt *key_direct(const int64_t *key, int64_t n, int64_t *base) {
-    uint64_t span = key_direct_span(key, n, base);
-    return span ? (KeyEnt *)calloc((size_t)span, sizeof(KeyEnt)) : NULL;
-}
-
 static inline void key_res_row(uint8_t op, KeyEnt *e, int fresh, const int64_t *x, int64_t t, int64_t *r,
                                uint8_t *spc) {
     if (fresh) e->curr = t ? x[t - 1] : 0;
@@ -280,43 +265,81 @@ static inline void key_res_row(uint8_t op, KeyEnt *e, int fresh, const int64_t *
     else if (e->prev != 0 && v == e->prev) { spc[t] = 2; r[t] = 0; e->prev = e->curr; e->curr = v; } /* undo */
     else { spc[t] = 0; r[t] = wdiff(v, e->curr); e->prev = e->curr; e->curr = v; }  /* delta */
 }
-#endif
 
-static inline void key_rebuild_row(uint8_t op, KeyEnt *e, int fresh, int64_t *x, int64_t t, const int64_t *r,
-                                   const uint8_t *spc) {
-    if (fresh) e->curr = t ? x[t - 1] : 0;
-    if (op == AURA_OP_KEY_STEP) {
-        x[t] = wadd(e->curr, r[t]);
-        e->curr = x[t];
-        return;
-    }
-    /* 1: wipe, 3: same, 2: undo, else delta; selects rather than a switch, since the codes are mixed row by
-       row (the same transitions as key_res_row) */
-    uint8_t c = spc[t];
-    int64_t cur = e->curr, prv = e->prev;
-    int64_t v = wadd(cur, r[t]);
-    v = c == 1 ? 0 : v;
-    v = c == 2 ? prv : v;
-    v = c == 3 ? cur : v;
-    x[t] = v;
-    e->prev = c == 3 ? prv : cur;
-    e->curr = v;
-}
-
-#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 /* Writer side of KEY_STEP / KEY_STATE over rows [0, n): residuals in r, special codes in spc (KEY_STATE).
    A key met for the first time in the block starts from the previous row's value (0 on row 0). */
 static int key_residuals(uint8_t op, const int64_t *x, const int64_t *key, int64_t n, int64_t *r, uint8_t *spc) {
+    if (n <= 0) return 0;
     int64_t base = 0;
-    KeyEnt *dir = key_direct(key, n, &base);
-    if (dir) {
-        for (int64_t t = 0; t < n; t++) {
-            KeyEnt *e = &dir[(uint64_t)key[t] - (uint64_t)base];
-            int fresh = !e->used;
-            e->used = 1;
-            key_res_row(op, e, fresh, x, t, r, spc);
+    uint64_t span = key_direct_span(key, n, &base);
+    if (span) {
+        const int do_pf = span > 2048;
+        const int64_t n_pf = (do_pf && n > 16) ? n - 16 : 0;
+        if (op == AURA_OP_KEY_STEP) {
+            int64_t *curr = (int64_t *)malloc((size_t)span * sizeof(int64_t));
+            uint8_t *used = (uint8_t *)calloc((size_t)span, 1);
+            if (!curr || !used) { free(curr); free(used); return -1; }
+            int64_t prev_x = 0, t = 0;
+            for (; t < n_pf; t++) {
+                uint64_t pidx = (uint64_t)key[t + 16] - (uint64_t)base;
+                __builtin_prefetch(used + pidx, 1, 3);
+                __builtin_prefetch(curr + pidx, 1, 3);
+                uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+                int64_t cur = prev_x;
+                if (__builtin_expect(used[idx], 1)) cur = curr[idx];
+                else used[idx] = 1;
+                int64_t v = x[t];
+                r[t] = wdiff(v, cur);
+                curr[idx] = v;
+                prev_x = v;
+            }
+            for (; t < n; t++) {
+                uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+                int64_t cur = prev_x;
+                if (__builtin_expect(used[idx], 1)) cur = curr[idx];
+                else used[idx] = 1;
+                int64_t v = x[t];
+                r[t] = wdiff(v, cur);
+                curr[idx] = v;
+                prev_x = v;
+            }
+            free(curr);
+            free(used);
+            return 0;
         }
-        free(dir);
+        int64_t *cp = (int64_t *)malloc((size_t)(2 * span) * sizeof(int64_t));
+        uint8_t *used = (uint8_t *)calloc((size_t)span, 1);
+        if (!cp || !used) { free(cp); free(used); return -1; }
+        int64_t prev_x = 0, t = 0;
+        for (; t < n_pf; t++) {
+            uint64_t pidx = (uint64_t)key[t + 16] - (uint64_t)base;
+            __builtin_prefetch(used + pidx, 1, 3);
+            __builtin_prefetch(cp + 2 * pidx, 1, 3);
+            uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+            int64_t cur = prev_x, prv = 0;
+            if (__builtin_expect(used[idx], 1)) { cur = cp[2 * idx]; prv = cp[2 * idx + 1]; }
+            else used[idx] = 1;
+            int64_t v = x[t];
+            if (v == 0) { spc[t] = 1; r[t] = 0; cp[2 * idx + 1] = cur; cp[2 * idx] = 0; }
+            else if (v == cur) { spc[t] = 3; r[t] = 0; cp[2 * idx + 1] = prv; cp[2 * idx] = cur; }
+            else if (prv != 0 && v == prv) { spc[t] = 2; r[t] = 0; cp[2 * idx + 1] = cur; cp[2 * idx] = v; }
+            else { spc[t] = 0; r[t] = wdiff(v, cur); cp[2 * idx + 1] = cur; cp[2 * idx] = v; }
+            prev_x = v;
+        }
+        for (; t < n; t++) {
+            uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+            int64_t cur = prev_x, prv = 0;
+            if (__builtin_expect(used[idx], 1)) { cur = cp[2 * idx]; prv = cp[2 * idx + 1]; }
+            else used[idx] = 1;
+            int64_t v = x[t];
+            if (v == 0) { spc[t] = 1; r[t] = 0; cp[2 * idx + 1] = cur; cp[2 * idx] = 0; }
+            else if (v == cur) { spc[t] = 3; r[t] = 0; cp[2 * idx + 1] = prv; cp[2 * idx] = cur; }
+            else if (prv != 0 && v == prv) { spc[t] = 2; r[t] = 0; cp[2 * idx + 1] = cur; cp[2 * idx] = v; }
+            else { spc[t] = 0; r[t] = wdiff(v, cur); cp[2 * idx + 1] = cur; cp[2 * idx] = v; }
+            prev_x = v;
+        }
+        free(cp);
+        free(used);
         return 0;
     }
     KeyHT h = {0};
@@ -331,8 +354,89 @@ static int key_residuals(uint8_t op, const int64_t *x, const int64_t *key, int64
 }
 #endif
 
-/* Reader side: rebuild x[0, n) from residuals r and special codes spc */
-static int key_rebuild(uint8_t op, int64_t *x, const int64_t *key, int64_t n, const int64_t *r, const uint8_t *spc) {
+static KeyDirStep *key_dir_step_prep(WorkerScratch *ws, uint64_t span, uint32_t *out_ep) {
+    if (ws->key_dir_step_cap < span) {
+        uint64_t ncap = span + (span >> 4);
+        if (ncap < 1024) ncap = 1024;
+        if (ncap > KEY_DIRECT_SPAN) ncap = KEY_DIRECT_SPAN;
+        KeyDirStep *nt = (KeyDirStep *)calloc((size_t)ncap, sizeof(KeyDirStep));
+        if (!nt) return NULL;
+        free(ws->key_dir_step);
+        ws->key_dir_step = nt;
+        ws->key_dir_step_cap = ncap;
+        ws->key_dir_step_epoch = 0;
+    }
+    uint32_t ep = ++ws->key_dir_step_epoch;
+    if (__builtin_expect(ep == 0, 0)) {
+        memset(ws->key_dir_step, 0, (size_t)ws->key_dir_step_cap * sizeof(KeyDirStep));
+        ep = ws->key_dir_step_epoch = 1;
+    }
+    *out_ep = ep;
+    return ws->key_dir_step;
+}
+
+static KeyDirState *key_dir_state_prep(WorkerScratch *ws, uint64_t span, uint32_t *out_ep) {
+    if (ws->key_dir_state_cap < span) {
+        uint64_t ncap = span + (span >> 4);
+        if (ncap < 1024) ncap = 1024;
+        if (ncap > KEY_DIRECT_SPAN) ncap = KEY_DIRECT_SPAN;
+        KeyDirState *nt = (KeyDirState *)calloc((size_t)ncap, sizeof(KeyDirState));
+        if (!nt) return NULL;
+        free(ws->key_dir_state);
+        ws->key_dir_state = nt;
+        ws->key_dir_state_cap = ncap;
+        ws->key_dir_state_epoch = 0;
+    }
+    uint32_t ep = ++ws->key_dir_state_epoch;
+    if (__builtin_expect(ep == 0, 0)) {
+        memset(ws->key_dir_state, 0, (size_t)ws->key_dir_state_cap * sizeof(KeyDirState));
+        ep = ws->key_dir_state_epoch = 1;
+    }
+    *out_ep = ep;
+    return ws->key_dir_state;
+}
+
+static int key_ht_step_grow(WorkerScratch *ws, uint64_t min_cap, uint32_t ep, uint64_t seed) {
+    uint64_t ocap = ws->key_ht_step_cap;
+    uint64_t ncap = ocap ? ocap * 2 : (min_cap ? min_cap : 256);
+    KeyStepHTSlot *nt = (KeyStepHTSlot *)calloc((size_t)ncap, sizeof(KeyStepHTSlot));
+    if (!nt) return -1;
+    const KeyStepHTSlot *ot = ws->key_ht_step;
+    const uint64_t nmask = ncap - 1;
+    for (uint64_t j = 0; j < ocap; j++) {
+        if (ot[j].epoch != ep) continue;
+        uint64_t q = hmix64((uint64_t)ot[j].key ^ seed) & nmask;
+        while (nt[q].epoch == ep) q = (q + 1) & nmask;
+        nt[q] = ot[j];
+    }
+    free(ws->key_ht_step);
+    ws->key_ht_step = nt;
+    ws->key_ht_step_cap = ncap;
+    return 0;
+}
+
+static int key_ht_state_grow(WorkerScratch *ws, uint64_t min_cap, uint32_t ep, uint64_t seed) {
+    uint64_t ocap = ws->key_ht_state_cap;
+    uint64_t ncap = ocap ? ocap * 2 : (min_cap ? min_cap : 256);
+    KeyStateHTSlot *nt = (KeyStateHTSlot *)calloc((size_t)ncap, sizeof(KeyStateHTSlot));
+    if (!nt) return -1;
+    const KeyStateHTSlot *ot = ws->key_ht_state;
+    const uint64_t nmask = ncap - 1;
+    for (uint64_t j = 0; j < ocap; j++) {
+        if (ot[j].epoch != ep) continue;
+        uint64_t q = hmix64((uint64_t)ot[j].key ^ seed) & nmask;
+        while (nt[q].epoch == ep) q = (q + 1) & nmask;
+        nt[q] = ot[j];
+    }
+    free(ws->key_ht_state);
+    ws->key_ht_state = nt;
+    ws->key_ht_state_cap = ncap;
+    return 0;
+}
+
+/* Reader side: rebuild x[0, n) from residuals r and special codes spc using reusable WorkerScratch tables */
+static int key_rebuild(WorkerScratch *ws, uint8_t op, int64_t *restrict x, const int64_t *restrict key, int64_t n,
+                       const int64_t *restrict r, const uint8_t *restrict spc) {
     if (n <= 0) return 0;
     int64_t base = 0;
     uint64_t span = key_direct_span(key, n, &base);
@@ -340,120 +444,186 @@ static int key_rebuild(uint8_t op, int64_t *x, const int64_t *key, int64_t n, co
         const int do_pf = span > 2048;
         const int64_t n_pf = (do_pf && n > 16) ? n - 16 : 0;
         if (op == AURA_OP_KEY_STEP) {
-            int64_t *curr = (int64_t *)calloc((size_t)span, sizeof(int64_t));
-            uint8_t *used = (uint8_t *)calloc((size_t)span, 1);
-            if (!curr || !used) { free(curr); free(used); return -2; }
+            uint32_t ep = 0;
+            KeyDirStep *restrict dir = key_dir_step_prep(ws, span, &ep);
+            if (!dir) return -2;
             int64_t prev_x = 0, t = 0;
             for (; t < n_pf; t++) {
                 uint64_t pidx = (uint64_t)key[t + 16] - (uint64_t)base;
-                __builtin_prefetch(used + pidx, 1, 3);
-                __builtin_prefetch(curr + pidx, 1, 3);
+                __builtin_prefetch(&dir[pidx], 1, 3);
                 uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+                KeyDirStep *e = &dir[idx];
                 int64_t cur = prev_x;
-                if (__builtin_expect(used[idx], 1)) cur = curr[idx];
-                else used[idx] = 1;
+                if (__builtin_expect(e->epoch == ep, 1)) cur = e->curr;
+                else e->epoch = ep;
                 int64_t v = wadd(cur, r[t]);
-                curr[idx] = v;
+                e->curr = v;
                 x[t] = v;
                 prev_x = v;
             }
             for (; t < n; t++) {
                 uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+                KeyDirStep *e = &dir[idx];
                 int64_t cur = prev_x;
-                if (__builtin_expect(used[idx], 1)) cur = curr[idx];
-                else used[idx] = 1;
+                if (__builtin_expect(e->epoch == ep, 1)) cur = e->curr;
+                else e->epoch = ep;
                 int64_t v = wadd(cur, r[t]);
-                curr[idx] = v;
+                e->curr = v;
                 x[t] = v;
                 prev_x = v;
             }
-            free(curr);
-            free(used);
             return 0;
         }
-        int64_t *cp = (int64_t *)calloc((size_t)(2 * span), sizeof(int64_t));
-        uint8_t *used = (uint8_t *)calloc((size_t)span, 1);
-        if (!cp || !used) { free(cp); free(used); return -2; }
+        uint32_t ep = 0;
+        KeyDirState *restrict dir = key_dir_state_prep(ws, span, &ep);
+        if (!dir) return -2;
         int64_t prev_x = 0, t = 0;
         for (; t < n_pf; t++) {
             uint64_t pidx = (uint64_t)key[t + 16] - (uint64_t)base;
-            __builtin_prefetch(used + pidx, 1, 3);
-            __builtin_prefetch(cp + 2 * pidx, 1, 3);
+            __builtin_prefetch(&dir[pidx], 1, 3);
             uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+            KeyDirState *e = &dir[idx];
             int64_t cur = prev_x, prv = 0;
-            if (__builtin_expect(used[idx], 1)) { cur = cp[2 * idx]; prv = cp[2 * idx + 1]; }
-            else used[idx] = 1;
+            if (__builtin_expect(e->epoch == ep, 1)) { cur = e->curr; prv = e->prev; }
+            else e->epoch = ep;
             uint8_t c = spc[t];
             int64_t v0 = wadd(cur, r[t]);
             int64_t v = (c & 2) ? ((c & 1) ? cur : prv) : ((c & 1) ? 0 : v0);
             x[t] = v;
-            cp[2 * idx + 1] = (c == 3) ? prv : cur;
-            cp[2 * idx] = v;
+            e->prev = (c == 3) ? prv : cur;
+            e->curr = v;
             prev_x = v;
         }
         for (; t < n; t++) {
             uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+            KeyDirState *e = &dir[idx];
             int64_t cur = prev_x, prv = 0;
-            if (__builtin_expect(used[idx], 1)) { cur = cp[2 * idx]; prv = cp[2 * idx + 1]; }
-            else used[idx] = 1;
+            if (__builtin_expect(e->epoch == ep, 1)) { cur = e->curr; prv = e->prev; }
+            else e->epoch = ep;
             uint8_t c = spc[t];
             int64_t v0 = wadd(cur, r[t]);
             int64_t v = (c & 2) ? ((c & 1) ? cur : prv) : ((c & 1) ? 0 : v0);
             x[t] = v;
-            cp[2 * idx + 1] = (c == 3) ? prv : cur;
-            cp[2 * idx] = v;
+            e->prev = (c == 3) ? prv : cur;
+            e->curr = v;
             prev_x = v;
         }
-        free(cp);
-        free(used);
         return 0;
     }
     const uint64_t cap0 = n >= 4096 ? 1024 : 256;
+    const uint64_t seed = key_ws_seed(ws);
     if (op == AURA_OP_KEY_STEP) {
-        KeyStepHT h = {0};
-        if (ksht_grow(&h, cap0) < 0) return -2;
+        if (ws->key_ht_step_cap == 0) {
+            if (key_ht_step_grow(ws, cap0, 1, seed) < 0) return -2;
+            ws->key_ht_step_epoch = 0;
+        }
+        uint32_t ep = ++ws->key_ht_step_epoch;
+        if (__builtin_expect(ep == 0, 0)) {
+            memset(ws->key_ht_step, 0, (size_t)ws->key_ht_step_cap * sizeof(KeyStepHTSlot));
+            ep = ws->key_ht_step_epoch = 1;
+        }
+        KeyStepHTSlot *tab = ws->key_ht_step;
+        uint64_t cap = ws->key_ht_step_cap, mask = cap - 1, lim = cap >> 1, cnt = 0;
         int64_t prev_x = 0;
         for (int64_t t = 0; t < n; t++) {
-            if ((h.n + 1) * 2 > h.cap && ksht_grow(&h, 0) < 0) { ksht_free(&h); return -2; }
-            if (t + 16 < n) {
-                uint64_t pq = hmix64((uint64_t)key[t + 16]) & (h.cap - 1);
-                __builtin_prefetch(h.used + pq, 1, 3);
-                __builtin_prefetch(h.s + pq, 1, 3);
+            if (cap > 4096 && t + 16 < n) {
+                uint64_t pq = hmix64((uint64_t)key[t + 16] ^ seed) & mask;
+                __builtin_prefetch(&tab[pq], 1, 3);
             }
             int64_t k = key[t];
-            uint64_t q = hmix64((uint64_t)k) & (h.cap - 1);
-            while (h.used[q] && h.s[q].key != k) q = (q + 1) & (h.cap - 1);
+            uint64_t q = hmix64((uint64_t)k ^ seed) & mask;
+            KeyStepHTSlot *slot = &tab[q];
+            if (__builtin_expect(slot->epoch == ep && slot->key == k, 1)) {
+                int64_t v = wadd(slot->curr, r[t]);
+                slot->curr = v;
+                x[t] = v;
+                prev_x = v;
+                continue;
+            }
+            while (tab[q].epoch == ep && tab[q].key != k) q = (q + 1) & mask;
             int64_t cur;
-            if (!h.used[q]) {
-                h.used[q] = 1;
-                h.s[q].key = k;
-                h.n++;
+            if (tab[q].epoch != ep) {
+                if (__builtin_expect(cnt + 1 > lim, 0)) {
+                    if (key_ht_step_grow(ws, 0, ep, seed) < 0) return -2;
+                    tab = ws->key_ht_step;
+                    cap = ws->key_ht_step_cap;
+                    mask = cap - 1;
+                    lim = cap >> 1;
+                    q = hmix64((uint64_t)k ^ seed) & mask;
+                    while (tab[q].epoch == ep) q = (q + 1) & mask;
+                }
+                tab[q].epoch = ep;
+                tab[q].key = k;
+                cnt++;
                 cur = prev_x;
             } else {
-                cur = h.s[q].curr;
+                cur = tab[q].curr;
             }
             int64_t v = wadd(cur, r[t]);
-            h.s[q].curr = v;
+            tab[q].curr = v;
             x[t] = v;
             prev_x = v;
         }
-        ksht_free(&h);
         return 0;
     }
-    KeyHT h = {0};
-    if (kht_grow_to(&h, cap0) < 0) return -2;
-    for (int64_t t = 0; t < n; t++) {
-        if ((h.n + 1) * 2 > h.cap && kht_grow(&h) < 0) { kht_free(&h); return -2; }
-        if (t + 16 < n) {
-            uint64_t pq = hmix64((uint64_t)key[t + 16]) & (h.cap - 1);
-            __builtin_prefetch(&h.t[pq], 1, 1);
-        }
-        int fresh;
-        KeyEnt *e = kht_get(&h, key[t], &fresh);
-        if (!e) { kht_free(&h); return -2; }
-        key_rebuild_row(op, e, fresh, x, t, r, spc);
+    if (ws->key_ht_state_cap == 0) {
+        if (key_ht_state_grow(ws, cap0, 1, seed) < 0) return -2;
+        ws->key_ht_state_epoch = 0;
     }
-    kht_free(&h);
+    uint32_t ep = ++ws->key_ht_state_epoch;
+    if (__builtin_expect(ep == 0, 0)) {
+        memset(ws->key_ht_state, 0, (size_t)ws->key_ht_state_cap * sizeof(KeyStateHTSlot));
+        ep = ws->key_ht_state_epoch = 1;
+    }
+    KeyStateHTSlot *tab = ws->key_ht_state;
+    uint64_t cap = ws->key_ht_state_cap, mask = cap - 1, lim = cap >> 1, cnt = 0;
+    int64_t prev_x = 0;
+    for (int64_t t = 0; t < n; t++) {
+        if (cap > 4096 && t + 16 < n) {
+            uint64_t pq = hmix64((uint64_t)key[t + 16] ^ seed) & mask;
+            __builtin_prefetch(&tab[pq], 1, 3);
+        }
+        int64_t k = key[t];
+        uint64_t q = hmix64((uint64_t)k ^ seed) & mask;
+        KeyStateHTSlot *slot = &tab[q];
+        if (__builtin_expect(slot->epoch == ep && slot->key == k, 1)) {
+            int64_t cur = slot->curr, prv = slot->prev;
+            uint8_t c = spc[t];
+            int64_t v0 = wadd(cur, r[t]);
+            int64_t v = (c & 2) ? ((c & 1) ? cur : prv) : ((c & 1) ? 0 : v0);
+            x[t] = v;
+            slot->prev = (c == 3) ? prv : cur;
+            slot->curr = v;
+            prev_x = v;
+            continue;
+        }
+        while (tab[q].epoch == ep && tab[q].key != k) q = (q + 1) & mask;
+        int64_t cur = prev_x, prv = 0;
+        if (tab[q].epoch != ep) {
+            if (__builtin_expect(cnt + 1 > lim, 0)) {
+                if (key_ht_state_grow(ws, 0, ep, seed) < 0) return -2;
+                tab = ws->key_ht_state;
+                cap = ws->key_ht_state_cap;
+                mask = cap - 1;
+                lim = cap >> 1;
+                q = hmix64((uint64_t)k ^ seed) & mask;
+                while (tab[q].epoch == ep) q = (q + 1) & mask;
+            }
+            tab[q].epoch = ep;
+            tab[q].key = k;
+            cnt++;
+        } else {
+            cur = tab[q].curr;
+            prv = tab[q].prev;
+        }
+        uint8_t c = spc[t];
+        int64_t v0 = wadd(cur, r[t]);
+        int64_t v = (c & 2) ? ((c & 1) ? cur : prv) : ((c & 1) ? 0 : v0);
+        x[t] = v;
+        tab[q].prev = (c == 3) ? prv : cur;
+        tab[q].curr = v;
+        prev_x = v;
+    }
     return 0;
 }
 /* ---- FOLLOW (5.1): a column of at most two values in a block ----------------------------------------
@@ -617,7 +787,38 @@ static inline void fexpr_values(const AuraColumn *sl, const int64_t *restrict v,
             memcpy(&f, &u, 4);
             out[k] = (double)f;
         }
-    } else if (sl->scale >= 1 && sl->scale <= 76) {
+    } else if (sl->scale >= 1 && sl->scale <= 18) {
+#if defined(AURA_X86)
+        emit_f64_strip(v, m, sl->scale, out, 0, 0);
+#elif defined(AURA_ARM64)
+        const double p10 = P10D[sl->scale];
+        if (isa() == ISA_NEON) {
+            const double inv = INV_P10D[sl->scale];
+            const float64x2_t vp10 = vdupq_n_f64(p10), vinv = vdupq_n_f64(inv);
+            const int64x2_t lim = vdupq_n_s64(1LL << 51), nlim = vdupq_n_s64(-(1LL << 51));
+            int64_t k = 0;
+            for (; k + 2 <= m; k += 2) {
+                int64x2_t vx = vld1q_s64(v + k);
+                uint64x2_t bad = vorrq_u64(vcgtq_s64(vx, lim), vcltq_s64(vx, nlim));
+                if (__builtin_expect((vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) == 0, 1)) {
+                    float64x2_t vd  = vcvtq_f64_s64(vx);
+                    float64x2_t q0  = vmulq_f64(vd, vinv);
+                    float64x2_t rem = vfmsq_f64(vd, q0, vp10);
+                    vst1q_f64(out + k, vfmaq_f64(q0, rem, vinv));
+                } else {
+                    out[k]     = (double)v[k] / p10;
+                    out[k + 1] = (double)v[k + 1] / p10;
+                }
+            }
+            for (; k < m; k++) out[k] = (double)v[k] / p10;
+        } else {
+            for (int64_t k = 0; k < m; k++) out[k] = (double)v[k] / p10;
+        }
+#else
+        const double d = P10D[sl->scale];
+        for (int64_t k = 0; k < m; k++) out[k] = (double)v[k] / d;
+#endif
+    } else if (sl->scale >= 19 && sl->scale <= 76) {
         const double d = P10D[sl->scale];
         for (int64_t k = 0; k < m; k++) out[k] = (double)v[k] / d;
     } else {
@@ -633,12 +834,17 @@ static void fexpr_block(const AuraColumn *sl, int e, const AuraColumn *sa, const
                         const int64_t *vb, int64_t n, const int64_t *res, int64_t *x) {
     double ad[FEXPR_CHUNK + 1], bd[FEXPR_CHUNK], pd[FEXPR_CHUNK];
     int f32 = sl->phys_kind == AURA_KIND_INT64;
+    const int need_ap = (e >= 1 && e <= 3);
+    const int need_b  = (e >= 4);
+    if (need_b && !vb) memset(bd, 0, sizeof(bd));
+    double prev_a = NAN;
     for (int64_t k0 = 0; k0 < n; k0 += FEXPR_CHUNK) {
         int64_t m = n - k0 < FEXPR_CHUNK ? n - k0 : FEXPR_CHUNK;
         /* ad[0] is the row before the chunk (NaN before row 0), ad[1..m] the chunk */
-        if (k0) fexpr_values(sa, va + k0 - 1, 1, ad); else ad[0] = NAN;
+        if (need_ap) ad[0] = prev_a;
         fexpr_values(sa, va + k0, m, ad + 1);
-        if (vb) fexpr_values(sb, vb + k0, m, bd); else memset(bd, 0, sizeof(double) * (size_t)m);
+        if (need_ap) prev_a = ad[m];
+        if (need_b && vb) fexpr_values(sb, vb + k0, m, bd);
         const double *a = ad + 1, *ap = ad, *b = bd;
         switch (e) {
         case 0:  for (int64_t k = 0; k < m; k++) pd[k] = a[k]; break;
@@ -686,6 +892,55 @@ static int ctx_count_for_mode(uint8_t ctx_mode) {
         default:                   return 1;
     }
 }
+#if defined(AURA_X86) && !defined(AURA_VARIANT)
+/* 16-wide Hillis-Steele prefix propagation for AURA_CTX_PRICE_PATH5: resolves all 16 directions in 4 palignr+blend steps */
+static AURA_TGT_AVX2 int64_t price_path5_avx2(const int64_t *restrict cv, int64_t i, int64_t n, int seeded,
+                                              uint8_t *restrict out_ctx, uint32_t *io_last) {
+    uint32_t last = *io_last;
+    const __m128i vzero = _mm_setzero_si128();
+    const __m128i v2  = _mm_set1_epi8(2);
+    const __m128i v4  = _mm_set1_epi8(4);
+    const __m128i v1  = _mm_set1_epi8(1);
+    for (; i + 16 <= n; i += 16) {
+        uint32_t up_m = 0, dn_m = 0;
+        for (int g = 0; g < 4; g++) {
+            __m256i p = _mm256_loadu_si256((const __m256i *)(cv + i + 4 * g - 1));
+            __m256i c = _mm256_loadu_si256((const __m256i *)(cv + i + 4 * g));
+            up_m |= (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(c, p))) << (4 * g);
+            dn_m |= (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(p, c))) << (4 * g);
+        }
+        uint32_t mv_m = up_m | dn_m;
+        if (__builtin_expect(mv_m == 0, 0)) {
+            uint8_t code = (uint8_t)(last + (last < 4));
+            _mm_storeu_si128((__m128i *)(out_ctx + (i - seeded)), _mm_set1_epi8((char)code));
+            continue;
+        }
+        /* Expand 16-bit masks to 16 bytes (0xFF or 0x00) */
+        const __m128i shuf = _mm_setr_epi8(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1);
+        const __m128i bit  = _mm_setr_epi8(1,2,4,8,16,32,64,(char)128, 1,2,4,8,16,32,64,(char)128);
+        __m128i dn = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(_mm_cvtsi32_si128((int)dn_m), shuf), bit), bit);
+        __m128i mv = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(_mm_cvtsi32_si128((int)mv_m), shuf), bit), bit);
+        __m128i orig_mv = mv;
+        __m128i d = _mm_and_si128(dn, v2);
+        d  = _mm_blendv_epi8(_mm_alignr_epi8(d,  vzero, 15), d,  mv);
+        mv = _mm_or_si128(mv, _mm_alignr_epi8(mv, vzero, 15));
+        d  = _mm_blendv_epi8(_mm_alignr_epi8(d,  vzero, 14), d,  mv);
+        mv = _mm_or_si128(mv, _mm_alignr_epi8(mv, vzero, 14));
+        d  = _mm_blendv_epi8(_mm_alignr_epi8(d,  vzero, 12), d,  mv);
+        mv = _mm_or_si128(mv, _mm_alignr_epi8(mv, vzero, 12));
+        d  = _mm_blendv_epi8(_mm_alignr_epi8(d,  vzero,  8), d,  mv);
+        mv = _mm_or_si128(mv, _mm_alignr_epi8(mv, vzero,  8));
+        d  = _mm_blendv_epi8(_mm_set1_epi8((char)last), d, mv);
+        __m128i lt4  = _mm_cmpgt_epi8(v4, d);
+        __m128i add1 = _mm_and_si128(_mm_andnot_si128(orig_mv, lt4), v1);
+        _mm_storeu_si128((__m128i *)(out_ctx + (i - seeded)), _mm_add_epi8(d, add1));
+        last = (uint32_t)(uint8_t)_mm_extract_epi8(d, 15);
+    }
+    *io_last = last;
+    return i;
+}
+#endif
+
 static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n_parent, int64_t n_child,
                            int64_t *const *col_i64, int64_t *const *group_counts,
                            int snap_column, uint8_t *out_ctx, int *out_nctx) {
@@ -699,8 +954,40 @@ static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n
         /* level k of a group: 0 for k = 0, 1 for 1..2, 2 for 3..7, 3 from 8 on; plus 4 in a snapshot message */
         static const uint8_t lead[2][8] = {{0, 1, 1, 2, 2, 2, 2, 2}, {4, 5, 5, 6, 6, 6, 6, 6}};
         int64_t pos = 0;
+        const int64_t *snapv = (snap_column >= 0 && col_i64[snap_column]) ? col_i64[snap_column] : NULL;
+        int has_snap = 0;
+        for (int64_t m = 0; snapv && m < n_parent; m++) {
+            if (snapv[m] != 0) { has_snap = 1; break; }
+        }
+        if (s->num_groups == 2 && !has_snap) {
+            const int64_t *g0 = group_counts[0], *g1 = group_counts[1];
+            uint64_t lead0;
+            memcpy(&lead0, lead[0], 8);
+            for (int64_t m = 0; m < n_parent; m++) {
+                int64_t c0 = g0[m], c1 = g1[m];
+                if (__builtin_expect((uint64_t)c0 <= 8 && (uint64_t)c1 <= 8 && c0 + c1 + 8 <= n_child - pos, 1)) {
+                    memcpy(out_ctx + pos, &lead0, 8);
+                    pos += c0;
+                    memcpy(out_ctx + pos, &lead0, 8);
+                    pos += c1;
+                    continue;
+                }
+                int64_t cg[2] = {c0, c1};
+                for (int g = 0; g < 2; g++) {
+                    int64_t cnt = cg[g];
+                    cnt = cnt < 0 ? 0 : cnt;
+                    cnt = cnt > n_child - pos ? n_child - pos : cnt;
+                    if (pos + 8 <= n_child) memcpy(out_ctx + pos, &lead0, 8);
+                    else memcpy(out_ctx + pos, lead[0], (size_t)(cnt < 8 ? cnt : 8));
+                    if (__builtin_expect(cnt > 8, 0)) memset(out_ctx + pos + 8, 3, (size_t)(cnt - 8));
+                    pos += cnt;
+                }
+            }
+            if (pos < n_child) memset(out_ctx + pos, 0, (size_t)(n_child - pos));
+            return;
+        }
         for (int64_t m = 0; m < n_parent; m++) {
-            int is_snap = (snap_column >= 0 && col_i64[snap_column][m] != 0);
+            int is_snap = (snapv && snapv[m] != 0);
             for (int g = 0; g < s->num_groups; g++) {
                 /* without branches on the count (groups are empty or not at random in update feeds): one
                    8-byte store while 8 bytes remain, which the next group overwrites where it spills */
@@ -738,15 +1025,22 @@ static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n
         for (; i < mlen; i++) out_ctx[i] = (uint8_t)(cv[i + seeded] != cv[i + seeded - 1]);
     } else if (cm == AURA_CTX_DT6) {
         int64_t i = 0;
-        if (seeded == 0 && mlen > 0) { out_ctx[0] = dt_class(0); i = 1; }
-        for (; i < mlen; i++) out_ctx[i] = dt_class(wdiff(cv[i + seeded], cv[i + seeded - 1]));
+        if (seeded == 0 && mlen > 0) { out_ctx[0] = 0; i = 1; }
+        const int64_t *restrict p = cv + seeded;
+        for (; i < mlen; i++) {
+            uint64_t u = (uint64_t)p[i] - (uint64_t)p[i - 1];
+            out_ctx[i] = (uint8_t)((u >= 1) + (u >= 2) + (u >= 4) + (u >= 16) + (u >= 128));
+        }
     } else if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a < s->num_columns && col_i64[sl->ref_a]) {
-        const int64_t *sd = col_i64[sl->ref_a];
-        for (int64_t i = 0; i < mlen; i++) {
-            int64_t idx = i + seeded;
-            int dt0  = (idx > 0 && cv[idx] == cv[idx - 1]) ? 1 : 0;
-            int flip = (idx > 0) ? ((sd[idx] != 0) ^ (sd[idx - 1] != 0)) : 0;
-            out_ctx[i] = (uint8_t)(dt0 * 2 + flip);
+        const int64_t *restrict sd = col_i64[sl->ref_a];
+        int64_t i = 0;
+        if (seeded == 0 && mlen > 0) { out_ctx[0] = 0; i = 1; }
+        const int64_t *restrict p = cv + seeded;
+        const int64_t *restrict sdp = sd + seeded;
+        for (; i < mlen; i++) {
+            uint8_t dt0  = (uint8_t)(p[i] == p[i - 1]);
+            uint8_t flip = (uint8_t)((sdp[i] != 0) ^ (sdp[i - 1] != 0));
+            out_ctx[i] = (uint8_t)((dt0 << 1) | flip);
         }
     } else if (cm == AURA_CTX_SIGN3) {
         for (int64_t i = 0; i < mlen; i++) {
@@ -755,10 +1049,63 @@ static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n
         }
     } else if (cm == AURA_CTX_PRICE_PATH5) {
         uint32_t last = 4;
-        for (int64_t i = 0; i < n; i++) {
-            uint8_t code = (i == 0) ? 4 : (uint8_t)td_step(cv[i - 1], cv[i], &last);
-            if (i >= seeded) out_ctx[i - seeded] = code;
+        if (seeded == 0 && n > 0) out_ctx[0] = 4;
+        int64_t i = 1;
+        for (; i < seeded && i < n; i++) (void)td_step(cv[i - 1], cv[i], &last);
+#if defined(AURA_X86)
+        if (isa() >= ISA_AVX2 && i + 16 <= n)
+            i = price_path5_avx2(cv, i, n, seeded, out_ctx, &last);
+#elif defined(AURA_ARM64)
+        if (isa() == ISA_NEON && i + 16 <= n) {
+            const uint8x16_t vzero = vdupq_n_u8(0), v2 = vdupq_n_u8(2), v4 = vdupq_n_u8(4), v1 = vdupq_n_u8(1);
+            for (; i + 16 <= n; i += 16) {
+                uint16x8_t u0, u1, d0, d1;
+                {
+                    int64x2_t p0 = vld1q_s64(cv + i - 1),  c0 = vld1q_s64(cv + i + 0);
+                    int64x2_t p1 = vld1q_s64(cv + i + 1),  c1 = vld1q_s64(cv + i + 2);
+                    int64x2_t p2 = vld1q_s64(cv + i + 3),  c2 = vld1q_s64(cv + i + 4);
+                    int64x2_t p3 = vld1q_s64(cv + i + 5),  c3 = vld1q_s64(cv + i + 6);
+                    uint32x4_t ua = vmovn_high_u64(vmovn_u64(vcgtq_s64(c0, p0)), vcgtq_s64(c1, p1));
+                    uint32x4_t ub = vmovn_high_u64(vmovn_u64(vcgtq_s64(c2, p2)), vcgtq_s64(c3, p3));
+                    uint32x4_t da = vmovn_high_u64(vmovn_u64(vcltq_s64(c0, p0)), vcltq_s64(c1, p1));
+                    uint32x4_t db = vmovn_high_u64(vmovn_u64(vcltq_s64(c2, p2)), vcltq_s64(c3, p3));
+                    u0 = vmovn_high_u32(vmovn_u32(ua), ub);
+                    d0 = vmovn_high_u32(vmovn_u32(da), db);
+                }
+                {
+                    int64x2_t p4 = vld1q_s64(cv + i + 7),  c4 = vld1q_s64(cv + i + 8);
+                    int64x2_t p5 = vld1q_s64(cv + i + 9),  c5 = vld1q_s64(cv + i + 10);
+                    int64x2_t p6 = vld1q_s64(cv + i + 11), c6 = vld1q_s64(cv + i + 12);
+                    int64x2_t p7 = vld1q_s64(cv + i + 13), c7 = vld1q_s64(cv + i + 14);
+                    uint32x4_t ua = vmovn_high_u64(vmovn_u64(vcgtq_s64(c4, p4)), vcgtq_s64(c5, p5));
+                    uint32x4_t ub = vmovn_high_u64(vmovn_u64(vcgtq_s64(c6, p6)), vcgtq_s64(c7, p7));
+                    uint32x4_t da = vmovn_high_u64(vmovn_u64(vcltq_s64(c4, p4)), vcltq_s64(c5, p5));
+                    uint32x4_t db = vmovn_high_u64(vmovn_u64(vcltq_s64(c6, p6)), vcltq_s64(c7, p7));
+                    u1 = vmovn_high_u32(vmovn_u32(ua), ub);
+                    d1 = vmovn_high_u32(vmovn_u32(da), db);
+                }
+                uint8x16_t up = vmovn_high_u16(vmovn_u16(u0), u1);
+                uint8x16_t dn = vmovn_high_u16(vmovn_u16(d0), d1);
+                uint8x16_t mv = vorrq_u8(up, dn);
+                uint8x16_t orig_mv = mv;
+                uint8x16_t d = vandq_u8(dn, v2);
+                d  = vbslq_u8(mv, d, vextq_u8(vzero, d, 15));
+                mv = vorrq_u8(mv, vextq_u8(vzero, mv, 15));
+                d  = vbslq_u8(mv, d, vextq_u8(vzero, d, 14));
+                mv = vorrq_u8(mv, vextq_u8(vzero, mv, 14));
+                d  = vbslq_u8(mv, d, vextq_u8(vzero, d, 12));
+                mv = vorrq_u8(mv, vextq_u8(vzero, mv, 12));
+                d  = vbslq_u8(mv, d, vextq_u8(vzero, d, 8));
+                mv = vorrq_u8(mv, vextq_u8(vzero, mv, 8));
+                d  = vbslq_u8(mv, d, vdupq_n_u8((uint8_t)last));
+                uint8x16_t lt4  = vcltq_u8(d, v4);
+                uint8x16_t add1 = vandq_u8(vbicq_u8(lt4, orig_mv), v1);
+                vst1q_u8(out_ctx + (i - seeded), vaddq_u8(d, add1));
+                last = vgetq_lane_u8(d, 15);
+            }
         }
+#endif
+        for (; i < n; i++) out_ctx[i - seeded] = (uint8_t)td_step(cv[i - 1], cv[i], &last);
     } else {
         *out_nctx = 1;
     }

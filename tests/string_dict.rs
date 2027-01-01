@@ -1112,3 +1112,211 @@ fn one_batch_zero_copy_matches_streaming_and_multi_chunk_lz() {
         assert_eq!(col.str_at(i).unwrap(), want.as_str(), "row {i}");
     }
 }
+
+#[test]
+fn column_strings_first_seen_order_and_text_form_utf8_and_binary_fallback() {
+    // 1. Column::strings preserves exact first-seen dictionary order across >2000 unique multi-byte
+    //    UTF-8 entries and duplicates (exercises open-addressed table growth & rehash).
+    let mut input = Vec::with_capacity(5000);
+    let mut expected_dict = Vec::new();
+    for i in 0..2500usize {
+        let s = format!("ключ_€_{i}");
+        expected_dict.push(s.clone());
+        input.push(s);
+        if i % 3 == 0 {
+            input.push(expected_dict[i / 2].clone());
+        }
+    }
+    let col = Column::strings(input.iter().map(String::as_str));
+    match &col {
+        Column::Str { ids, dict } => {
+            assert_eq!(dict, &expected_dict);
+            assert_eq!(ids.len(), input.len());
+            for (r, &id) in ids.iter().enumerate() {
+                assert_eq!(dict[id as usize], input[r]);
+            }
+        }
+        other => panic!("expected Column::Str, got {other:?}"),
+    }
+
+    // 2. Template text_form=2 (AURA_TEXT_TEMPLATE, no dictionary -> o.dict_offsets == NULL) on BOTH
+    //    valid UTF-8 (Column::Str) AND non-UTF-8 AURA_T_STRING (Column::Binary fallback in text_column_from_out).
+    let n = 500usize;
+    let ts: Vec<i64> = (0..n as i64).map(|i| 1000 + i).collect();
+    let ok_want: Vec<String> = (0..n)
+        .map(|i| {
+            if i == n / 2 {
+                "EX_αβγ_EXC".to_string()
+            } else {
+                format!("ORD-{i:06}")
+            }
+        })
+        .collect();
+    let ok_batch = Batch::new(vec![
+        ("ts", Column::Int64(ts.clone())),
+        ("txt", Column::strings(ok_want.iter().map(String::as_str))),
+    ])
+    .unwrap();
+    let inspect_col1 = |bytes: &[u8], verify_crc: i32| -> (u8, u8) {
+        unsafe {
+            let mut fp = ptr::null_mut();
+            assert_eq!(
+                ffi::aura_file_open_mem(&mut fp, bytes.as_ptr(), bytes.len() as i64, verify_crc),
+                0
+            );
+            let sc = &*ffi::aura_file_schema(fp);
+            let out = (sc.columns[1].text_form, sc.columns[1].logical.type_);
+            ffi::aura_file_close(fp);
+            out
+        }
+    };
+
+    let ok_bytes = aura::write_to_vec(&ok_batch).unwrap();
+    let (ok_tf, ok_lt) = inspect_col1(&ok_bytes, 1);
+    assert_eq!(
+        (ok_tf, ok_lt),
+        (2, ffi::AURA_T_STRING),
+        "expected template text_form=2 so read.rs exercises text_column_from_out"
+    );
+    let ok_file = File::from_bytes(ok_bytes).unwrap();
+    let ok_got = ok_file.query().finish().unwrap();
+    assert_eq!(ok_got.parent_rows(), n);
+    match ok_got.column("txt").unwrap() {
+        Column::Str { .. } => {
+            for (i, w) in ok_want.iter().enumerate() {
+                assert_eq!(ok_got.column("txt").unwrap().str_at(i).unwrap(), w);
+            }
+        }
+        other => panic!("expected Column::Str for valid UTF-8 text_form=2, got {other:?}"),
+    }
+
+    // Write the same template as Column::Binary with one non-UTF-8 exception row, then flip only
+    // its logical type byte from AURA_T_BINARY (21) -> AURA_T_STRING (20) in the header to test
+    // `text_column_from_out(o, false)` falling back cleanly to Column::Binary.
+    let bad_want: Vec<Vec<u8>> = (0..n)
+        .map(|i| {
+            if i == n / 2 {
+                vec![b'E', b'X', 0xff, 0xfe, 0x80]
+            } else {
+                format!("ORD-{i:06}").into_bytes()
+            }
+        })
+        .collect();
+    let bin_batch = Batch::new(vec![
+        ("ts", Column::Int64(ts.clone())),
+        (
+            "txt",
+            Column::Binary {
+                ids: (0..n as i32).collect(),
+                dict: bad_want.clone(),
+            },
+        ),
+    ])
+    .unwrap();
+    let mut tf2_bad = aura::write_to_vec(&bin_batch).unwrap();
+    let ref_str_bytes = aura::write_to_vec(
+        &Batch::new(vec![
+            ("ts", Column::Int64(ts.clone())),
+            (
+                "txt",
+                Column::strings((0..n).map(|i| {
+                    if i == n / 2 {
+                        "EX___".to_string()
+                    } else {
+                        format!("ORD-{i:06}")
+                    }
+                })),
+            ),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let type_pos = (16..tf2_bad.len().min(ref_str_bytes.len()))
+        .find(|&p| tf2_bad[p] == ffi::AURA_T_BINARY && ref_str_bytes[p] == ffi::AURA_T_STRING)
+        .expect("locate column logical type byte in header");
+    tf2_bad[type_pos] = ffi::AURA_T_STRING;
+    let (tf2_tf, tf2_lt) = inspect_col1(&tf2_bad, 0);
+    assert_eq!(tf2_tf, 2, "must exercise text_form=2");
+    assert_eq!(
+        tf2_lt,
+        ffi::AURA_T_STRING,
+        "must enter text_column_from_out with binary=false"
+    );
+    let tf2_file = File::from_bytes_opts(tf2_bad, false).unwrap();
+    let tf2_got = tf2_file.query().finish().unwrap();
+    assert_eq!(tf2_got.parent_rows(), n);
+    match tf2_got.column("txt").unwrap() {
+        Column::Binary { .. } => {
+            for (i, w) in bad_want.iter().enumerate() {
+                assert_eq!(
+                    tf2_got.column("txt").unwrap().bytes_at(i).unwrap(),
+                    w.as_slice()
+                );
+            }
+        }
+        other => panic!("expected Column::Binary fallback on non-UTF-8 text_form=2, got {other:?}"),
+    }
+
+    // 3. Dictionary-encoded non-UTF-8 string column via aura_writer_intern (o.dict_offsets != NULL).
+    let mut bad_bytes = Vec::new();
+    let mut bad_offs = vec![0i64];
+    for w in &bad_want {
+        bad_bytes.extend_from_slice(w);
+        bad_offs.push(bad_bytes.len() as i64);
+    }
+    let schema = Schema::new([Col::timestamp("ts"), Col::string("bin_col")]).unwrap();
+    let bad_file_bytes = unsafe {
+        let mut w: *mut ffi::AuraWriter = ptr::null_mut();
+        assert_eq!(ffi::aura_writer_open_buf(&mut w, schema.raw()), 0);
+        let mut ids = vec![0i32; n];
+        assert_eq!(
+            ffi::aura_writer_intern(
+                w,
+                1,
+                bad_bytes.as_ptr(),
+                bad_offs.as_ptr(),
+                n as i64,
+                ids.as_mut_ptr()
+            ),
+            0
+        );
+        let cols = [
+            ffi::AuraColIn {
+                data: ts.as_ptr() as *const _,
+                nulls: ptr::null(),
+                input_is_f64: 0,
+                hi: ptr::null(),
+            },
+            ffi::AuraColIn {
+                data: ids.as_ptr() as *const _,
+                nulls: ptr::null(),
+                input_is_f64: 0,
+                hi: ptr::null(),
+            },
+        ];
+        assert_eq!(
+            ffi::aura_writer_write_batch(w, n as i64, 0, ptr::null(), cols.as_ptr()),
+            0
+        );
+        assert_eq!(ffi::aura_writer_finish(w), 0);
+        let mut len = 0i64;
+        let ptr_data = ffi::aura_writer_buf_data(w, &mut len);
+        let out = std::slice::from_raw_parts(ptr_data, len as usize).to_vec();
+        ffi::aura_writer_close(w);
+        out
+    };
+    let bad_file = File::from_bytes(bad_file_bytes).unwrap();
+    let bad_got = bad_file.query().finish().unwrap();
+    assert_eq!(bad_got.parent_rows(), n);
+    match bad_got.column("bin_col").unwrap() {
+        Column::Binary { .. } => {
+            for (i, w) in bad_want.iter().enumerate() {
+                assert_eq!(
+                    bad_got.column("bin_col").unwrap().bytes_at(i).unwrap(),
+                    w.as_slice()
+                );
+            }
+        }
+        other => panic!("expected Column::Binary fallback for non-UTF-8 dict, got {other:?}"),
+    }
+}

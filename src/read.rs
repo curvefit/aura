@@ -226,9 +226,28 @@ impl File {
         })
     }
 
+    /// Open a borrowed in-memory file for the duration of `f`, closing the C handle before
+    /// `bytes` can be dropped. Callers must not return any buffer borrowing from `File`.
+    pub(crate) fn with_bytes<T>(bytes: &[u8], f: impl FnOnce(&File) -> Result<T>) -> Result<T> {
+        let mut ptr = ptr::null_mut();
+        let rc = unsafe {
+            ffi::aura_file_open_mem(&mut ptr, bytes.as_ptr(), bytes.len() as i64, 1 as c_int)
+        };
+        check_last(rc)?;
+        let file = Self {
+            ptr,
+            _owned_bytes: None,
+        };
+        f(&file)
+    }
+
     /// The bytes of a file opened from memory.
     #[cfg(feature = "parquet")]
     pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+        if !self.ptr.is_null() {
+            unsafe { ffi::aura_file_close(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
         self._owned_bytes.take().unwrap_or_default()
     }
 
@@ -1079,34 +1098,88 @@ pub(crate) fn items<'a, T>(p: *const c_void, n: usize) -> &'a [T] {
     }
 }
 
-/// The rows of a text output (ids + dictionary, or offsets + bytes) as byte strings
-pub(crate) fn text_rows(o: &ffi::AuraArrayOut) -> Vec<Vec<u8>> {
-    let n = o.length as usize;
-    let cut = |offs: *const c_void, w: u8, bytes: *const u8, cnt: usize| -> Vec<Vec<u8>> {
-        let at = |k: usize| -> usize {
-            if w == 4 {
-                items::<i32>(offs, cnt + 1)[k] as usize
-            } else {
-                items::<i64>(offs, cnt + 1)[k] as usize
-            }
-        };
-        let total = if cnt == 0 { 0 } else { at(cnt) };
-        let data = items::<u8>(bytes as *const c_void, total);
-        (0..cnt).map(|k| data[at(k)..at(k + 1)].to_vec()).collect()
-    };
-    if !o.dict_offsets.is_null() {
-        let dict = cut(
-            o.dict_offsets,
-            o.dict_offsets_width,
-            o.dict_bytes,
-            o.dict_len as usize,
-        );
-        return items::<i32>(o.values, n)
-            .iter()
-            .map(|&id| dict.get(id as usize).cloned().unwrap_or_default())
-            .collect();
+/// Borrow the contiguous byte buffer and per-item offset slices of an offset+bytes array.
+enum OffsetSlice<'a> {
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+}
+
+impl<'a> OffsetSlice<'a> {
+    fn from_raw(offs: *const c_void, w: u8, cnt: usize) -> Self {
+        if w == 4 {
+            Self::I32(items::<i32>(offs, cnt + 1))
+        } else {
+            Self::I64(items::<i64>(offs, cnt + 1))
+        }
     }
-    cut(o.offsets, o.offsets_width, o.values as *const u8, n)
+
+    #[inline(always)]
+    fn span(&self, k: usize) -> (usize, usize) {
+        match self {
+            Self::I32(s) => (s[k] as usize, s[k + 1] as usize),
+            Self::I64(s) => (s[k] as usize, s[k + 1] as usize),
+        }
+    }
+
+    fn total(&self, cnt: usize) -> usize {
+        if cnt == 0 {
+            return 0;
+        }
+        match self {
+            Self::I32(s) => s[cnt] as usize,
+            Self::I64(s) => s[cnt] as usize,
+        }
+    }
+}
+
+/// Build a `Column::Str` or `Column::Binary` directly from borrowed `(offsets, values)` without
+/// allocating `N` intermediate `Vec<u8>`s or double-validating UTF-8.
+fn text_column_from_out(o: &ffi::AuraArrayOut, binary: bool) -> Column {
+    let n = o.length as usize;
+    let offs = OffsetSlice::from_raw(o.offsets, o.offsets_width, n);
+    let total = offs.total(n);
+    let data = items::<u8>(o.values, total);
+
+    if !binary {
+        let mut map: std::collections::HashMap<&[u8], i32> = std::collections::HashMap::new();
+        let mut dict: Vec<String> = Vec::new();
+        let mut ids: Vec<i32> = Vec::with_capacity(n);
+        let mut all_utf8 = true;
+
+        for k in 0..n {
+            let (a, b) = offs.span(k);
+            let slice = &data[a..b];
+            if let Some(&id) = map.get(slice) {
+                ids.push(id);
+                continue;
+            }
+            match std::str::from_utf8(slice) {
+                Ok(s) => {
+                    let id = i32::try_from(dict.len()).expect("more than 2^31 distinct strings");
+                    map.insert(slice, id);
+                    dict.push(s.to_owned());
+                    ids.push(id);
+                }
+                Err(_) => {
+                    all_utf8 = false;
+                    break;
+                }
+            }
+        }
+        if all_utf8 {
+            return Column::Str { ids, dict };
+        }
+    }
+
+    let mut dict = Vec::with_capacity(n);
+    for k in 0..n {
+        let (a, b) = offs.span(k);
+        dict.push(data[a..b].to_vec());
+    }
+    Column::Binary {
+        ids: (0..n as i32).collect(),
+        dict,
+    }
 }
 
 /// One output column of the core as a [`Column`] and its null bytes (`Some` when the column may hold nulls)
@@ -1135,32 +1208,48 @@ fn column_of(
     } else if !o.dict_offsets.is_null() || !o.offsets.is_null() {
         if !o.dict_offsets.is_null() {
             let ids = items::<i32>(o.values, n).to_vec();
-            let dict: Vec<Vec<u8>> = {
-                let cnt = o.dict_len as usize;
-                let at = |k: usize| -> usize {
-                    if o.dict_offsets_width == 4 {
-                        items::<i32>(o.dict_offsets, cnt + 1)[k] as usize
-                    } else {
-                        items::<i64>(o.dict_offsets, cnt + 1)[k] as usize
+            let cnt = o.dict_len as usize;
+            let offs = OffsetSlice::from_raw(o.dict_offsets, o.dict_offsets_width, cnt);
+            let total = offs.total(cnt);
+            let data = items::<u8>(o.dict_bytes as *const c_void, total);
+            if !binary {
+                let mut str_dict = Vec::with_capacity(cnt);
+                let mut all_utf8 = true;
+                for k in 0..cnt {
+                    let (a, b) = offs.span(k);
+                    match std::str::from_utf8(&data[a..b]) {
+                        Ok(s) => str_dict.push(s.to_owned()),
+                        Err(_) => {
+                            all_utf8 = false;
+                            break;
+                        }
                     }
-                };
-                let total = if cnt == 0 { 0 } else { at(cnt) };
-                let data = items::<u8>(o.dict_bytes as *const c_void, total);
-                (0..cnt).map(|k| data[at(k)..at(k + 1)].to_vec()).collect()
-            };
-            if !binary && dict.iter().all(|e| std::str::from_utf8(e).is_ok()) {
-                Column::Str {
-                    ids,
-                    dict: dict
-                        .into_iter()
-                        .map(|e| String::from_utf8(e).unwrap_or_default())
-                        .collect(),
+                }
+                if all_utf8 {
+                    Column::Str {
+                        ids,
+                        dict: str_dict,
+                    }
+                } else {
+                    let dict = (0..cnt)
+                        .map(|k| {
+                            let (a, b) = offs.span(k);
+                            data[a..b].to_vec()
+                        })
+                        .collect();
+                    Column::Binary { ids, dict }
                 }
             } else {
+                let dict = (0..cnt)
+                    .map(|k| {
+                        let (a, b) = offs.span(k);
+                        data[a..b].to_vec()
+                    })
+                    .collect();
                 Column::Binary { ids, dict }
             }
         } else {
-            text_column(text_rows(o), binary)
+            text_column_from_out(o, binary)
         }
     } else {
         match o.values_type {
@@ -1211,21 +1300,6 @@ pub(crate) fn column_scale(sl: &ffi::AuraColumn) -> u8 {
             crate::RAW_FLOAT_SCALE
         }
         _ => sl.scale,
-    }
-}
-
-/// Text rows as a string column (a binary one for binary types or when a row is not UTF-8)
-fn text_column(rows: Vec<Vec<u8>>, binary: bool) -> Column {
-    if !binary && rows.iter().all(|r| std::str::from_utf8(r).is_ok()) {
-        Column::strings(
-            rows.iter()
-                .map(|r| std::str::from_utf8(r).unwrap_or_default()),
-        )
-    } else {
-        Column::Binary {
-            ids: (0..rows.len() as i32).collect(),
-            dict: rows,
-        }
     }
 }
 

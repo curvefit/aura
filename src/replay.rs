@@ -516,7 +516,7 @@ pub struct Step64 {
 }
 
 macro_rules! step_impl {
-    ($t:ident, $v:ty, $sizes:ident, $rest:expr) => {
+    ($t:ident, $v:ty, $sizes:ident, $rest:expr, $any8:expr) => {
         impl $t {
             /// The state at the start of block `b`, reusing `book`'s memory; `None` when the block's sizes have
             /// the other width.
@@ -543,11 +543,34 @@ macro_rules! step_impl {
                 })
             }
 
+            #[inline(never)]
             fn walk(&self, k: usize, end: usize) -> usize {
                 let rest = $rest;
-                (k + 1..end)
-                    .find(|&j| rest(self.book[j]))
-                    .unwrap_or(self.levels)
+                let any8: fn(&[$v]) -> bool = $any8;
+                let start = k + 1;
+                if start >= end {
+                    return self.levels;
+                }
+                let s = &self.book[start..end];
+                let mut i = 0usize;
+                while i + 8 <= s.len() {
+                    let c = &s[i..i + 8];
+                    if any8(c) {
+                        for (o, &v) in c.iter().enumerate() {
+                            if rest(v) {
+                                return start + i + o;
+                            }
+                        }
+                    }
+                    i += 8;
+                }
+                while i < s.len() {
+                    if rest(s[i]) {
+                        return start + i;
+                    }
+                    i += 1;
+                }
+                self.levels
             }
 
             /// Apply one row (its number and size) and keep both bests and their sizes. The number must be
@@ -600,8 +623,23 @@ macro_rules! step_impl {
     };
 }
 
-step_impl!(Step, u32, U32, |v: u32| v != 0);
-step_impl!(Step64, i64, I64, |v: i64| v > 0);
+step_impl!(Step, u32, U32, |v: u32| v != 0, |c: &[u32]| (c[0]
+    | c[1]
+    | c[2]
+    | c[3]
+    | c[4]
+    | c[5]
+    | c[6]
+    | c[7])
+    != 0);
+step_impl!(Step64, i64, I64, |v: i64| v > 0, |c: &[i64]| (c[0] > 0)
+    | (c[1] > 0)
+    | (c[2] > 0)
+    | (c[3] > 0)
+    | (c[4] > 0)
+    | (c[5] > 0)
+    | (c[6] > 0)
+    | (c[7] > 0));
 
 /// One row at a time over a block with several values per level (the inline step of `aura.h`, `AuraStepV`). The
 /// book is one source per number: a row's step is one store whatever the number of values, and value `j` at the
@@ -654,10 +692,30 @@ impl<'a> StepV<'a> {
     }
 
     /// The first resting number in `from..end`, or `levels`.
+    #[inline(never)]
     fn walk(&self, from: usize, end: usize) -> usize {
-        (from..end)
-            .find(|&k| self.size.at(self.src[k]) > 0)
-            .unwrap_or(self.levels)
+        if from >= end {
+            return self.levels;
+        }
+        let origin = self.size.origin as isize;
+        let src = &self.src[from..end];
+        match self.size.piece {
+            Sizes::U32(v) => {
+                for (i, &s) in src.iter().enumerate() {
+                    if v[(s as isize + origin) as usize] != 0 {
+                        return from + i;
+                    }
+                }
+            }
+            Sizes::I64(v) => {
+                for (i, &s) in src.iter().enumerate() {
+                    if v[(s as isize + origin) as usize] > 0 {
+                        return from + i;
+                    }
+                }
+            }
+        }
+        self.levels
     }
 
     /// Apply row `row` of the block: its number, and whether its value 0 rests (above 0). The number must be

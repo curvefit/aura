@@ -160,12 +160,66 @@ static int enc_exceptions(BufW *out, const AuraColumn *sl, const AuraColIn *in, 
     return rc;
 }
 
-static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
-                        const ColumnHint *in_hints, ColumnHint *out_hints,
-                        int64_t n_parent, int64_t n_child,
-                        const int64_t *const *group_counts,
-                        const AuraColIn *cols, int64_t p_off, int64_t c_off,
-                        BufW *out_block, int64_t *out_min_ts, int64_t *out_max_ts) {
+/* Chunked L1-resident encoder counterpart of fexpr_block (predictors.c): converts references once per chunk
+   and executes the exact same IEEE-754 ops in the exact same order (FP_CONTRACT OFF), skipping ap for e >= 4. */
+static void fexpr_residuals(const AuraColumn *sl, int e, const AuraColumn *sa, const int64_t *va,
+                            const AuraColumn *sb, const int64_t *vb, const int64_t *xv, int64_t n, int64_t *res) {
+    double ad[FEXPR_CHUNK + 1], bd[FEXPR_CHUNK], pd[FEXPR_CHUNK];
+    const int f32 = sl->phys_kind == AURA_KIND_INT64;
+    const int need_prev = (e >= 1 && e <= 3);
+    for (int64_t k0 = 0; k0 < n; k0 += FEXPR_CHUNK) {
+        int64_t m = n - k0 < FEXPR_CHUNK ? n - k0 : FEXPR_CHUNK;
+        if (need_prev) {
+            if (k0) fexpr_values(sa, va + k0 - 1, 1, ad);
+            else ad[0] = NAN;
+        }
+        fexpr_values(sa, va + k0, m, ad + 1);
+        if (e >= 4) {
+            if (vb) fexpr_values(sb, vb + k0, m, bd);
+            else memset(bd, 0, sizeof(double) * (size_t)m);
+        }
+        const double *a = ad + 1, *ap = ad, *b = bd;
+        switch (e) {
+        case 0:  for (int64_t k = 0; k < m; k++) pd[k] = a[k]; break;
+        case 1:  for (int64_t k = 0; k < m; k++) pd[k] = (a[k] - ap[k]) / ap[k]; break;
+        case 2:  for (int64_t k = 0; k < m; k++) pd[k] = ((a[k] - ap[k]) / ap[k]) * 100.0; break;
+        case 3:  for (int64_t k = 0; k < m; k++) pd[k] = ((a[k] - ap[k]) / ap[k]) * 10000.0; break;
+        case 4:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] + b[k]; break;
+        case 5:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] - b[k]; break;
+        case 6:  for (int64_t k = 0; k < m; k++) pd[k] = 0.5 * (a[k] + b[k]); break;
+        case 7:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] * b[k]; break;
+        case 8:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] / b[k]; break;
+        case 9:  for (int64_t k = 0; k < m; k++) pd[k] = b[k] / a[k]; break;
+        case 10: for (int64_t k = 0; k < m; k++) pd[k] = a[k] / (a[k] + b[k]); break;
+        default: for (int64_t k = 0; k < m; k++) pd[k] = (a[k] - b[k]) / (a[k] + b[k]); break;
+        }
+        const int64_t *x = xv + k0;
+        int64_t *r = res + k0;
+        if (f32) {
+            for (int64_t k = 0; k < m; k++) {
+                double p = pd[k] != pd[k] ? 0.0 : pd[k];
+                float f = (float)p;
+                uint32_t u;
+                memcpy(&u, &f, 4);
+                r[k] = wdiff((int64_t)ord32((uint32_t)x[k]), (int64_t)ord32(u));
+            }
+        } else {
+            for (int64_t k = 0; k < m; k++) {
+                double p = pd[k] != pd[k] ? 0.0 : pd[k];
+                uint64_t u;
+                memcpy(&u, &p, 8);
+                r[k] = wdiff((int64_t)ord64((uint64_t)x[k]), (int64_t)ord64(u));
+            }
+        }
+    }
+}
+
+static int encode_block_ex(const AuraSchema *s, WBook *wb, int advance_wb, AuraBookCounts *bcounts,
+                           const ColumnHint *in_hints, ColumnHint *out_hints,
+                           int64_t n_parent, int64_t n_child,
+                           const int64_t *const *group_counts,
+                           const AuraColIn *cols, int64_t p_off, int64_t c_off,
+                           BufW *out_block, int64_t *out_min_ts, int64_t *out_max_ts) {
     const AuraSchema *fs = s; /* the file's schema; s is the block's, whose places columns have the block's scale (4.7) */
     AuraSchema *bs = NULL;
     out_block->len = 0;
@@ -191,21 +245,55 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         }
     }
 
+    EncodeScratch *es = tls_es_get();
+    int use_pool = es && !es->block_busy;
+    if (use_pool) es->block_busy = 1;
+
     int64_t max_rows = (n_parent > n_child ? n_parent : n_child) + 8;
     int64_t *col_i64[AURA_MAX_COLUMNS] = {0};
-    int64_t *res_buf = (int64_t *)malloc(sizeof(int64_t) * (size_t)max_rows);
-    uint8_t *spc_buf = (uint8_t *)malloc((size_t)max_rows);
-    uint8_t *ctx_buf = (uint8_t *)malloc((size_t)max_rows);
+    int64_t *col_slab_local = NULL;
+    int64_t *res_buf = NULL;
+    uint8_t *spc_buf = NULL;
+    uint8_t *ctx_buf = NULL;
     int64_t *gc_local[AURA_MAX_GROUPS] = {0};
     LevelLayout lay = {{0}, {0}, 0, 2, 0};
     int64_t *lvl = NULL, *tab = NULL, *res2 = NULL, *res3 = NULL, *bk_cur = NULL, *bk_prv = NULL;
+    int tab_owned = 0;
     uint32_t *stamp = NULL;
-    BufW lane2 = {0}, lane3 = {0}; /* the level lane coded in mode 2 and in mode 3 */
+    BufW lane2_local = {0}, lane3_local = {0}, b16w_local = {0};
+    BufW *lane2 = use_pool ? &es->lane2 : &lane2_local;
+    BufW *lane3 = use_pool ? &es->lane3 : &lane3_local;
+    BufW *b16w  = use_pool ? &es->b16w  : &b16w_local;
+    lane2->len = 0; lane2->err = 0;
+    lane3->len = 0; lane3->err = 0;
     int64_t *state_res[MAX_STATE_COLS] = {0};
     uint8_t *state_spc[MAX_STATE_COLS] = {0};
     FollowBlock *fol = NULL; /* the block's FOLLOW form of each column, allocated when there is one */
     int rc = AURA_ERR_NOMEM;
-    if (!res_buf || !spc_buf || !ctx_buf) goto fail;
+
+    if (use_pool) {
+        if (es->row_cap < max_rows) {
+            int64_t ncap = max_rows < 1024 ? 1024 : max_rows;
+            int64_t *nr = (int64_t *)realloc(es->res_buf, sizeof(int64_t) * (size_t)ncap);
+            if (!nr) goto fail;
+            es->res_buf = nr;
+            uint8_t *ns = (uint8_t *)realloc(es->spc_buf, (size_t)ncap);
+            if (!ns) goto fail;
+            es->spc_buf = ns;
+            uint8_t *nc = (uint8_t *)realloc(es->ctx_buf, (size_t)ncap);
+            if (!nc) goto fail;
+            es->ctx_buf = nc;
+            es->row_cap = ncap;
+        }
+        res_buf = es->res_buf;
+        spc_buf = es->spc_buf;
+        ctx_buf = es->ctx_buf;
+    } else {
+        res_buf = (int64_t *)malloc(sizeof(int64_t) * (size_t)max_rows);
+        spc_buf = (uint8_t *)malloc((size_t)max_rows);
+        ctx_buf = (uint8_t *)malloc((size_t)max_rows);
+        if (!res_buf || !spc_buf || !ctx_buf) goto fail;
+    }
     for (uint32_t i = 0; i < s->num_columns && !bs; i++) {
         if (!col_has_places(&s->columns[i])) continue;
         const size_t sz = offsetof(AuraSchema, columns) + sizeof(AuraColumn) * (size_t)s->num_columns;
@@ -215,14 +303,52 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         s = bs;
     }
 
-    /* Extract integer representations of all non-BYTES16 columns for this block */
+    /* Extract integer representations of all non-BYTES16 columns for this block.
+       Contiguous, aligned, non-null native int64 columns without exceptions/places are zero-copy borrowed;
+       all remaining extracted columns share one contiguous pooled slab (zero per-column malloc/free). */
+    uint8_t col_borrow[AURA_MAX_COLUMNS] = {0};
+    int64_t slab_need = 0;
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        int64_t n = (sl->axis == 0) ? n_parent : n_child;
+        if (sl->phys_kind == AURA_KIND_BYTES16 || n <= 0) continue;
+        int can_borrow = (sl->phys_kind != AURA_KIND_BOOL && sl->phys_kind != AURA_KIND_STR &&
+                          cols[i].data != NULL && (((uintptr_t)cols[i].data & 7u) == 0) &&
+                          !cols[i].input_is_f64 && !col_has_places(sl) &&
+                          !((sl->column_flags & AURA_COL_EXCEPTIONS) && sl->phys_kind == AURA_KIND_INT64 &&
+                            cols[i].hi && !sl->text_form) &&
+                          !((sl->column_flags & AURA_COL_NULLABLE) && cols[i].nulls));
+        col_borrow[i] = (uint8_t)can_borrow;
+        if (!can_borrow) slab_need += n;
+    }
+    int64_t *col_slab = NULL;
+    if (slab_need > 0) {
+        if (use_pool) {
+            if (es->col_slab_cap < slab_need) {
+                int64_t *ns = (int64_t *)realloc(es->col_slab, sizeof(int64_t) * (size_t)slab_need);
+                if (!ns) goto fail;
+                es->col_slab = ns;
+                es->col_slab_cap = slab_need;
+            }
+            col_slab = es->col_slab;
+        } else {
+            col_slab_local = (int64_t *)malloc(sizeof(int64_t) * (size_t)slab_need);
+            if (!col_slab_local) goto fail;
+            col_slab = col_slab_local;
+        }
+    }
+    int64_t slab_pos = 0;
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         int64_t n = (sl->axis == 0) ? n_parent : n_child;
         int64_t off = (sl->axis == 0) ? p_off : c_off;
         if (sl->phys_kind != AURA_KIND_BYTES16 && n > 0) {
-            col_i64[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
-            if (!col_i64[i]) goto fail;
+            if (col_borrow[i]) {
+                col_i64[i] = (int64_t *)((const int64_t *)cols[i].data + off);
+                continue;
+            }
+            col_i64[i] = col_slab + slab_pos;
+            slab_pos += n;
             if (extract_col_i64(sl, &cols[i], off, n, col_i64[i]) < 0) { rc = AURA_ERR_OVERFLOW; goto fail; }
             if ((sl->column_flags & AURA_COL_NULLABLE) && cols[i].nulls)
                 null_fill(col_i64[i], cols[i].nulls + off, n, !(sl->column_flags & AURA_COL_OMIT_WHEN_ZERO));
@@ -261,9 +387,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
     if (s->num_groups > 0) {
         bw_uv(out_block, (uint64_t)n_child);
         for (int g = 0; g < s->num_groups; g++) {
-            gc_local[g] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_parent);
-            if (!gc_local[g]) goto fail;
-            memcpy(gc_local[g], group_counts[g] + p_off, sizeof(int64_t) * (size_t)n_parent);
+            gc_local[g] = (int64_t *)(group_counts[g] + p_off);
             if (enc_lane_int(out_block, gc_local[g], NULL, 0, NULL, 1, n_parent, 0, s->profile) < 0) goto fail;
         }
     }
@@ -273,11 +397,34 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         for (int g = 0; g < ng; g++) start_levels += wb->n[g];
         /* the reader refuses a starting book beyond 2^24 levels (7.4): refuse to write one */
         if (start_levels > (1LL << 24)) { rc = AURA_ERR_OVERFLOW; goto fail; }
-        lvl = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n_child + 1));
-        res2 = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n_child + 1));
-        res3 = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n_child + 1));
-        if (!lvl || !res2 || !res3) goto fail;
-        if (book_levels(s, n_parent, n_child, gc_local, col_i64[ladder_column], wb, &lay, &tab, lvl) < 0) goto fail;
+        int64_t bk_need = n_child + 1;
+        if (use_pool) {
+            if (es->book_row_cap < bk_need) {
+                int64_t ncap = bk_need < 1024 ? 1024 : bk_need;
+                int64_t *nl = (int64_t *)realloc(es->lvl, sizeof(int64_t) * (size_t)ncap);
+                if (!nl) goto fail;
+                es->lvl = nl;
+                int64_t *n2 = (int64_t *)realloc(es->res2, sizeof(int64_t) * (size_t)ncap);
+                if (!n2) goto fail;
+                es->res2 = n2;
+                int64_t *n3 = (int64_t *)realloc(es->res3, sizeof(int64_t) * (size_t)ncap);
+                if (!n3) goto fail;
+                es->res3 = n3;
+                es->book_row_cap = ncap;
+            }
+            lvl = es->lvl;
+            res2 = es->res2;
+            res3 = es->res3;
+        } else {
+            lvl = (int64_t *)malloc(sizeof(int64_t) * (size_t)bk_need);
+            res2 = (int64_t *)malloc(sizeof(int64_t) * (size_t)bk_need);
+            res3 = (int64_t *)malloc(sizeof(int64_t) * (size_t)bk_need);
+            if (!lvl || !res2 || !res3) goto fail;
+        }
+        EncodeScratch *bk_es = (use_pool && !es->lane_busy) ? es : NULL;
+        tab_owned = (bk_es == NULL);
+        if (book_levels_ex(s, n_parent, n_child, gc_local, col_i64[ladder_column], wb, bk_es, &lay, &tab, lvl) < 0)
+            goto fail;
         /* Level numbers in mode 2 and in mode 3, each coded by the lane coder; the block keeps the smaller (mode 2
            on a tie: its numbers rebuild as a running sum) */
         int64_t unsorted = 0;
@@ -288,11 +435,11 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         const ColumnHint *ih = in_hints ? &in_hints[ladder_column] : NULL;
         ColumnHint h2 = {0}, h3 = {0};
         if (out_hints) h2 = h3 = out_hints[ladder_column];
-        if (enc_lane_hinted(&lane2, res2, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n_child, 0, s->profile, ih,
-                            out_hints ? &h2 : NULL) < 0 || lane2.err) goto fail;
-        if (enc_lane_hinted(&lane3, res3, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n_child, 0, s->profile, ih,
-                            out_hints ? &h3 : NULL) < 0 || lane3.err) goto fail;
-        lay.mode = lane3.len < lane2.len ? 3 : 2;
+        if (enc_lane_hinted(lane2, res2, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n_child, 0, s->profile, ih,
+                            out_hints ? &h2 : NULL) < 0 || lane2->err) goto fail;
+        if (enc_lane_hinted(lane3, res3, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n_child, 0, s->profile, ih,
+                            out_hints ? &h3 : NULL) < 0 || lane3->err) goto fail;
+        lay.mode = lane3->len < lane2->len ? 3 : 2;
         if (out_hints) out_hints[ladder_column] = lay.mode == 3 ? h3 : h2;
         bw_u8(out_block, (uint8_t)lay.mode);
         bw_u8(out_block, lay.wide ? 32 : 16);
@@ -301,11 +448,35 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         if (S > 0) {
             /* the starting book by level number (one lane per state column, 0 where a level does not rest), then
                the items of the block's rows from the same arrays the reader replays */
-            size_t cells = (size_t)S * (size_t)(lay.T ? lay.T : 1);
-            bk_cur = (int64_t *)malloc(sizeof(int64_t) * cells);
-            bk_prv = (int64_t *)malloc(sizeof(int64_t) * cells);
-            stamp = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(lay.T ? lay.T : 1));
-            if (!bk_cur || !bk_prv || !stamp) goto fail;
+            int64_t t_need = lay.T ? lay.T : 1;
+            int64_t cells = (int64_t)S * t_need;
+            if (use_pool) {
+                if (es->bk_cells_cap < cells) {
+                    int64_t ncap = cells < 4096 ? 4096 : cells;
+                    int64_t *nc = (int64_t *)realloc(es->bk_cur, sizeof(int64_t) * (size_t)ncap);
+                    if (!nc) goto fail;
+                    es->bk_cur = nc;
+                    int64_t *np = (int64_t *)realloc(es->bk_prv, sizeof(int64_t) * (size_t)ncap);
+                    if (!np) goto fail;
+                    es->bk_prv = np;
+                    es->bk_cells_cap = ncap;
+                }
+                if (es->stamp_cap < t_need) {
+                    int64_t ncap = t_need < 4096 ? 4096 : t_need;
+                    uint32_t *ns = (uint32_t *)realloc(es->stamp, sizeof(uint32_t) * (size_t)ncap);
+                    if (!ns) goto fail;
+                    es->stamp = ns;
+                    es->stamp_cap = ncap;
+                }
+                bk_cur = es->bk_cur;
+                bk_prv = es->bk_prv;
+                stamp = es->stamp;
+            } else {
+                bk_cur = (int64_t *)malloc(sizeof(int64_t) * (size_t)cells);
+                bk_prv = (int64_t *)malloc(sizeof(int64_t) * (size_t)cells);
+                stamp = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)t_need);
+                if (!bk_cur || !bk_prv || !stamp) goto fail;
+            }
             wbook_to_levels(wb, ng, S, &lay, tab, bk_cur, bk_prv);
             for (int sc = 0; sc < S; sc++)
                 if (enc_lane_int(out_block, bk_cur + (size_t)sc * (size_t)lay.T, NULL, 0, NULL, 1, lay.T, 1,
@@ -314,14 +485,30 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
             for (int sc = 0; sc < S; sc++) {
                 vals[sc] = col_i64[state_columns[sc]];
                 if (n_child > 0) {
-                    state_res[sc] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
-                    state_spc[sc] = (uint8_t *)calloc((size_t)n_child, 1);
-                    if (!state_res[sc] || !state_spc[sc]) goto fail;
+                    if (use_pool) {
+                        if (es->state_cap[sc] < n_child) {
+                            int64_t ncap = n_child < 1024 ? 1024 : n_child;
+                            int64_t *nr = (int64_t *)realloc(es->state_res[sc], sizeof(int64_t) * (size_t)ncap);
+                            if (!nr) goto fail;
+                            es->state_res[sc] = nr;
+                            uint8_t *ns = (uint8_t *)realloc(es->state_spc[sc], (size_t)ncap);
+                            if (!ns) goto fail;
+                            es->state_spc[sc] = ns;
+                            es->state_cap[sc] = ncap;
+                        }
+                        state_res[sc] = es->state_res[sc];
+                        state_spc[sc] = es->state_spc[sc];
+                    } else {
+                        state_res[sc] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
+                        state_spc[sc] = (uint8_t *)malloc((size_t)n_child);
+                        if (!state_res[sc] || !state_spc[sc]) goto fail;
+                    }
+                    memset(state_spc[sc], 0, (size_t)n_child);
                 }
             }
             book_state_items(n_parent, ng, gc_local, lvl, snap_column >= 0 ? col_i64[snap_column] : NULL, S, vals,
                              lay.T, bk_cur, bk_prv, stamp, state_res, state_spc, &repeats);
-            if (wbook_from_levels(wb, ng, S, &lay, tab, bk_cur) < 0) goto fail;
+            if (advance_wb && wbook_from_levels(wb, ng, S, &lay, tab, bk_cur) < 0) goto fail;
         }
         if (bcounts) {
             bcounts->blocks++;
@@ -427,26 +614,26 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         const uint8_t *in_nulls = (cols[i].nulls && (sl->column_flags & AURA_COL_NULLABLE)) ? (cols[i].nulls + off) : NULL;
 
         if (sl->phys_kind == AURA_KIND_BYTES16) {
-            BufW b16w = {0};
+            b16w->len = 0;
+            b16w->err = 0;
             /* a null lane only when the block holds a null: whether the caller passed a mask (which depends on
                how the rows were batched) must not change the bytes */
             int any_null = 0;
             for (int64_t k = 0; in_nulls && k < n && !any_null; k++) any_null = in_nulls[k] != 0;
             if (any_null) {
-                bw_u8(&b16w, 1); /* has nulllane */
+                bw_u8(b16w, 1); /* has nulllane */
                 for (int64_t k = 0; k < n; k++) res_buf[k] = in_nulls[k] ? 1 : 0;
-                if (enc_lane_int(&b16w, res_buf, NULL, 0, NULL, 1, n, 0, s->profile) < 0) { free(b16w.data); goto fail; }
+                if (enc_lane_int(b16w, res_buf, NULL, 0, NULL, 1, n, 0, s->profile) < 0) goto fail;
             } else if (sl->column_flags & AURA_COL_NULLABLE) {
-                bw_u8(&b16w, 0);
+                bw_u8(b16w, 0);
             }
             const uint8_t *src16 = (const uint8_t *)cols[i].data + 16 * off;
-            if (enc_lane_bytes16(&b16w, src16, n) < 0) { free(b16w.data); goto fail; }
+            if (enc_lane_bytes16(b16w, src16, n) < 0) goto fail;
             /* UUID text (1.6): the exception section closes the column's bytes */
             if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
-                enc_exceptions(&b16w, sl, &cols[i], off, n, NULL, in_nulls, s->profile) < 0) { free(b16w.data); goto fail; }
-            bw_uv(out_block, (uint64_t)b16w.len);
-            bw_bytes(out_block, b16w.data, b16w.len);
-            free(b16w.data);
+                enc_exceptions(b16w, sl, &cols[i], off, n, NULL, in_nulls, s->profile) < 0) goto fail;
+            bw_uv(out_block, (uint64_t)b16w->len);
+            bw_bytes(out_block, b16w->data, b16w->len);
             continue;
         }
 
@@ -456,7 +643,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         build_column_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_column, ctx_buf, &nctx);
 
         if ((int)i == ladder_column && s->num_groups > 0) { /* the level lane, coded above */
-            const BufW *ll = lay.mode == 3 ? &lane3 : &lane2;
+            const BufW *ll = lay.mode == 3 ? lane3 : lane2;
             bw_bytes(out_block, ll->data, ll->len);
             continue;
         }
@@ -500,6 +687,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
 
         /* Standard causal predictors */
         const int64_t *xv = col_i64[i];
+        const int64_t *lane_vals = res_buf;
         int64_t lane_n = n;
         int has_null = 0;
         uint8_t op = sl->pred_op;
@@ -511,7 +699,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
 
         if (op == AURA_OP_RAW) {
             if (!in_nulls) {
-                if (n > 0) memcpy(res_buf, xv, sizeof(int64_t) * (size_t)n); /* xv is NULL in a block without rows */
+                if (n > 0) lane_vals = xv; /* zero-copy: xv is already contiguous int64 */
             } else {
                 for (int64_t k = 0; k < n; k++) {
                     if (in_nulls[k]) { spc_buf[k] = 1; res_buf[k] = 0; has_null = 1; }
@@ -592,8 +780,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         } else if (op == AURA_OP_FLOAT_EXPR) {
             const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != AURA_NO_COLUMN ? &s->columns[sl->ref_b] : NULL;
             const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
-            for (int64_t k = 0; k < n; k++)
-                res_buf[k] = wdiff(fexpr_ord(sl, xv[k]), fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k));
+            fexpr_residuals(sl, fexpr_k[i], sa, va, sb, vb, xv, n, res_buf);
         } else if (op == AURA_OP_FOLLOW && n == 0) {
             lane_n = 0; /* child rows a block does not have: no seeds were written, so there is no form */
         } else if (op == AURA_OP_FOLLOW) {
@@ -611,7 +798,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         const uint8_t *lane_spc = has_null ? spc_buf : NULL;
         int lane_nsp = has_null ? 1 : 0;
         if (op == AURA_OP_KEY_STATE) { lane_spc = spc_buf; lane_nsp = 3; } /* wipe, undo, same (as STATE) */
-        if (enc_lane_hinted(out_block, res_buf, lane_spc, lane_nsp,
+        if (enc_lane_hinted(out_block, lane_vals, lane_spc, lane_nsp,
                             nctx > 1 ? ctx_buf : NULL, nctx, lane_n, allow_cp, s->profile, ih, oh) < 0) goto fail;
         if (col_has_places(&fs->columns[i])) {
             if (enc_places_exceptions(out_block, &cols[i], off, n, xv, sl->logical.dec_scale - sl->scale, in_nulls,
@@ -623,11 +810,28 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
     rc = out_block->err ? out_block->err : AURA_OK;
 
 fail:
-    for (uint32_t i = 0; i < s->num_columns; i++) free(col_i64[i]);
-    for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc_local[g]);
-    free(lvl); free(tab); free(res2); free(res3); free(bk_cur); free(bk_prv); free(stamp);
-    free(lane2.data); free(lane3.data);
-    for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(state_res[sc]); free(state_spc[sc]); }
-    free(res_buf); free(spc_buf); free(ctx_buf); free(fol); free(bs);
+    if (tab_owned) free(tab);
+    free(fol);
+    free(bs);
+    if (use_pool) {
+        es->block_busy = 0;
+        es_trim(es);
+    } else {
+        free(col_slab_local);
+        free(lvl); free(res2); free(res3); free(bk_cur); free(bk_prv); free(stamp);
+        free(lane2_local.data); free(lane3_local.data); free(b16w_local.data);
+        for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(state_res[sc]); free(state_spc[sc]); }
+        free(res_buf); free(spc_buf); free(ctx_buf);
+    }
     return rc;
+}
+
+static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
+                        const ColumnHint *in_hints, ColumnHint *out_hints,
+                        int64_t n_parent, int64_t n_child,
+                        const int64_t *const *group_counts,
+                        const AuraColIn *cols, int64_t p_off, int64_t c_off,
+                        BufW *out_block, int64_t *out_min_ts, int64_t *out_max_ts) {
+    return encode_block_ex(s, wb, 1, bcounts, in_hints, out_hints, n_parent, n_child,
+                           group_counts, cols, p_off, c_off, out_block, out_min_ts, out_max_ts);
 }

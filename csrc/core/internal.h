@@ -142,7 +142,7 @@ static const double P10D[77] = {
     1e68, 1e69, 1e70, 1e71, 1e72, 1e73, 1e74, 1e75, 1e76
 };
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) || defined(AURA_ARM64)
 /* Rounded-to-nearest IEEE-754 reciprocals 1 / 10^s for 0 <= s <= 18.
    Used with Markstein's exact 3-instruction FMA sequence (q0 = x * inv; rem = x - q0 * 10^s; q = q0 + rem * inv),
    which is bit-for-bit identical to x / 10^s for all integers |x| <= 2^53 and 0 <= s <= 18. */
@@ -190,6 +190,7 @@ typedef struct {
     HistEnt  *t;
     uint64_t  cap;
     uint64_t  mask;
+    uint64_t  seed;
     uint32_t *slots;
     int64_t   nslots;
     int64_t   slotcap;
@@ -213,11 +214,69 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
    Accepts optional pre-allocated sym_scratch (size >= n + IL_W) to avoid per-lane malloc/mmap.
    Sets *out_is_const = 1 if lane was L_CONST (allowing SIMD ramp fast path on OP_STEP!). */
 
-/* out_is_f64 of AuraColOut: any of its low six bits asks for doubles (it was a 0 / 1 flag), the top two
-   for bitmaps (AURA_OUT_BITMAP_VALS, AURA_OUT_BITMAP_NULLS) */
-#define OUT_F64_BITS 0x3Fu
+/* out_is_f64 of AuraColOut: bits 0..4 ask for doubles (AURA_OUT_F64 = 0x01), bit 5 (OUT_NARROW, internal to
+   read_surface.c) emits directly in the column's 1/2/4-byte logical width (or 4-byte float32 with AURA_OUT_F64),
+   and bits 6..7 ask for bitmaps (AURA_OUT_BITMAP_VALS, AURA_OUT_BITMAP_NULLS). */
+#define OUT_F64_BITS 0x1Fu
+#define OUT_NARROW   0x20u
 #define OUT_BITMAPS  (AURA_OUT_BITMAP_VALS | AURA_OUT_BITMAP_NULLS)
+/* Internal-only AuraReadOptions.out_flags bit(s), stripped at public API boundaries:
+   AURA_OUT_TEXT_IDS_ONLY emits int32 dict ids for dictionary STR/SIDE columns without copying the dictionary
+   (used by RowFilter, which already pre-built P->lut from aura_file_str_dict). */
+#define AURA_OUT_TEXT_IDS_ONLY 0x10000000u
+#define AURA_OUT_INTERNAL_MASK AURA_OUT_TEXT_IDS_ONLY
 #define MAX_STATE_COLS 8
+
+/* Per-thread reusable write-path scratch arena (eliminates per-block/per-lane malloc/free and 4 MiB mmap churn) */
+typedef struct {
+    /* block_encode buffers (guarded by block_busy) */
+    int       block_busy;
+    int64_t  *res_buf;
+    uint8_t  *spc_buf;
+    uint8_t  *ctx_buf;
+    int64_t   row_cap;
+    int64_t  *col_slab;
+    int64_t   col_slab_cap;
+    int64_t  *lvl;
+    int64_t  *res2;
+    int64_t  *res3;
+    int64_t   book_row_cap;
+    int64_t  *tab;
+    int64_t   tab_cap;
+    int64_t  *bk_cur;
+    int64_t  *bk_prv;
+    int64_t   bk_cells_cap;
+    uint32_t *stamp;
+    int64_t   stamp_cap;
+    int64_t  *state_res[MAX_STATE_COLS];
+    uint8_t  *state_spc[MAX_STATE_COLS];
+    int64_t   state_cap[MAX_STATE_COLS];
+    BufW      lane2, lane3, b16w;
+    int64_t  *book_gap;
+    int64_t   book_gap_cap;
+    void     *book_pairs_a;
+    void     *book_pairs_b;
+    uint32_t *book_rank;
+    int64_t   book_u_cap;
+    /* lane_encode buffers (guarded by lane_busy for recursive L_RLE/L_SPLIT sub-lanes) */
+    int       lane_busy;
+    BufW      lane_lw;
+    BufW      lane_raw;
+    int64_t  *lane_x;
+    int16_t  *lane_dist;
+    uint16_t *lane_sym;
+    uint16_t *lane_hsym;
+    uint16_t *lane_csym;
+    int64_t   lane_cap;
+    int16_t  *lane_cls_map;
+    HistHT    ht;
+    /* rANS encoder buffers (guarded by rans_busy) */
+    int       rans_busy;
+    uint16_t *rans_wb[4];
+    int64_t   rans_wb_cap;
+    uint8_t  *rans_sbuf;
+    int64_t   rans_sbuf_cap;
+} EncodeScratch;
 
 /* Order books (docs/SPEC.md 7): the price level numbers of a block. Group g's levels are the numbers
    off[g] .. off[g] + cnt[g] - 1, in ascending price order, and the groups follow one another, so the two sides of
@@ -263,7 +322,10 @@ enum {
     AURA_ORDER_F16    = 5  /* float16 bit patterns, 0 .. 2^16 - 1 */
 };
 
+#define POOL_MIN_WORK_BYTES (256LL << 10) /* waking sleeping worker threads costs ~30-80 us; keep small jobs inline */
 static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
+static void run_pool_job_work(void *(*worker)(void *), void *arg, int64_t nitems, int64_t work_bytes,
+                              int64_t min_per_thread, int32_t nthreads);
 
 /* ---- Reference shift (docs/SPEC.md 5.1) ------------------------------------------------------------------
    Columns are related up to a power of ten more often than not: a notional is price * size at whatever tick
@@ -341,6 +403,12 @@ typedef struct {
     ReplayOutT *replay;          /* aura_file_read_replay, else NULL */
 } DepthSink;
 
+/* Combined epoch-tagged direct & hash slots for KEY_STEP / KEY_STATE decode (predictors.c) */
+typedef struct { uint32_t epoch; uint32_t pad; int64_t curr; } KeyDirStep;
+typedef struct { uint32_t epoch; uint32_t pad; int64_t curr, prev; } KeyDirState;
+typedef struct { int64_t key, curr; uint32_t epoch; uint32_t pad; } KeyStepHTSlot;
+typedef struct { int64_t key, curr, prev; uint32_t epoch; uint32_t pad; } KeyStateHTSlot;
+
 /* Persistent per-worker L2-resident scratch arena (eliminates malloc/free/mmap/munmap per block!) */
 typedef struct {
     uint16_t *sym_buf;
@@ -350,6 +418,21 @@ typedef struct {
     uint8_t  *spc_buf;
     uint8_t  *ctx_buf;
     int64_t   row_cap;
+    int64_t  *rle_buf;
+    int64_t   rle_cap;
+    KeyDirStep     *key_dir_step;
+    uint64_t        key_dir_step_cap;
+    uint32_t        key_dir_step_epoch;
+    KeyDirState    *key_dir_state;
+    uint64_t        key_dir_state_cap;
+    uint32_t        key_dir_state_epoch;
+    KeyStepHTSlot  *key_ht_step;
+    uint64_t        key_ht_step_cap;
+    uint32_t        key_ht_step_epoch;
+    KeyStateHTSlot *key_ht_state;
+    uint64_t        key_ht_state_cap;
+    uint32_t        key_ht_state_epoch;
+    uint64_t        key_hash_seed;
     int64_t  *ladder_res;
     int64_t   ladder_cap;
     int64_t  *state_res[MAX_STATE_COLS];
@@ -361,9 +444,9 @@ typedef struct {
     int64_t   col_cap[AURA_MAX_COLUMNS];
     uint8_t  *null_buf[AURA_MAX_COLUMNS];
     int64_t   null_cap[AURA_MAX_COLUMNS];
-    int64_t  *exc_buf[AURA_MAX_COLUMNS]; /* exceptions of the block being decoded: rows, then deltas */
-    int64_t   exc_cap[AURA_MAX_COLUMNS];
-    int64_t   exc_n[AURA_MAX_COLUMNS];
+    int64_t  *exc_buf; /* exceptions of the column being decoded: rows, then deltas [, high words] */
+    int64_t   exc_cap;
+    int64_t   exc_n;
     AuraSchema *bschema;  /* the block's schema of a file with places columns: their scale is the block's (4.7) */
     int64_t  *column_bytes; /* when set: add the stored size of every skipped column ([num_columns] = block overhead) */
     /* the book of the block being decoded (book_replay.c) */
@@ -433,7 +516,7 @@ typedef struct {
     int64_t        count;
     int64_t        total;
     uint32_t       rec_crc;
-    int            state;     /* 0 = not decoded, 1 = ready, < 0 = sticky error code (atomic) */
+    int            state;     /* 0 = not decoded, 1 = ready, 2 = decoding, < 0 = sticky error code (atomic) */
     int64_t       *offs;
     uint8_t       *bytes;
     uint8_t        scratch;   /* bytes is a scratch file's mapping of total bytes (aura_file_spill), not memory */
@@ -473,6 +556,7 @@ struct AuraFile {
     int64_t       *str_count;
     RDict         *dicts;
     aura_mutex_t   dict_mu;
+    aura_cond_t    dict_cv;
     char          *spill_beside; /* aura_file_spill: a dictionary of more than spill_over bytes goes to a scratch file */
     int64_t        spill_over;
     AuraDerived   *derived;    /* schema.num_derived columns rebuilt from the book (docs/SPEC.md 7.9) */
@@ -488,8 +572,6 @@ struct AuraFile {
     uint64_t           *key_set_vals;
     uint64_t            key_set_len;
 };
-
-static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
 
 /* The typed writer (typed_writer.c) in front of an AuraWriter: aura_writer_finish plans and codes the rows it
    still holds, aura_writer_close frees it */
@@ -519,10 +601,14 @@ static void notes_build(uint8_t *out, int version, const AuraSchema *s, const Au
 typedef struct RowFilter RowFilter;
 static int  filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **out);
 static void filter_set_nthreads(RowFilter *F, int32_t nthreads);
+static int  filter_is_empty(const RowFilter *F);
+static int  filter_is_all(const RowFilter *F);
 static int  filter_block_may_match(const RowFilter *F, int64_t b);
 static int  cmp_i64(const void *a, const void *b);
 static int  filter_rows(RowFilter *F, int64_t lo, int64_t hi, const uint8_t *blk_allow, uint8_t **mask, int64_t *n,
                         int64_t *kept);
+static int  filter_read_streaming(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out);
+static int  filter_scan_block(const AuraScan *s, int64_t b, AuraResult **out);
 static void filter_free(RowFilter *F);
 
 #endif /* AURA_CORE_INTERNAL_H */

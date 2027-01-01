@@ -6,16 +6,18 @@
 //!   Tardis `book_change` (expanding bid/ask arrays into queryable Aura level rows while
 //!   preserving byte-exact SHA-256 revert).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 
 use crate::batch::{Batch, Column};
 use crate::error::{Error, Result};
 use crate::read::File;
 
 use super::{
-    format_float_fixed, format_float_trimmed, infer_float_fmt, read_bytes, read_u8, read_uv,
-    skip_bom_ws, write_aura_with_revert, write_bytes, write_uv, PortOptions, RevertEnvelope,
-    SourceKind, Unwrapped,
+    infer_float_fmt, read_bytes, read_u8, read_uv, skip_bom_ws, write_aura_with_revert,
+    write_bytes, write_float_fixed, write_float_trimmed, write_i64, write_uv, PortOptions,
+    RevertEnvelope, SourceKind, Unwrapped,
 };
 
 // ================================================================================================
@@ -28,9 +30,9 @@ enum JKind<'a> {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Str(String),
+    Str(Cow<'a, str>),
     Arr(Vec<JVal<'a>>),
-    Obj(Vec<(String, &'a [u8], JVal<'a>)>), // (decoded_key, raw_key_without_quotes, value)
+    Obj(Vec<(Cow<'a, str>, &'a [u8], JVal<'a>)>), // (decoded_key, raw_key_without_quotes, value)
 }
 
 #[derive(Debug, Clone)]
@@ -55,19 +57,40 @@ impl<'a> JParser<'a> {
         }
     }
 
-    fn parse_string_inner(&mut self) -> Result<(String, &'a [u8])> {
+    fn parse_string_inner(&mut self) -> Result<(Cow<'a, str>, &'a [u8])> {
         if self.i >= self.b.len() || self.b[self.i] != b'"' {
             return Err(Error::custom("JSON: expected '\"'"));
         }
         self.i += 1;
         let inner_start = self.i;
-        let mut out = String::new();
+        // Fast path: zero-allocation borrow when no backslash escape appears before the closing quote.
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'"' {
+                let raw_inner = &self.b[inner_start..self.i];
+                let s = std::str::from_utf8(raw_inner)
+                    .map_err(|_| Error::custom("JSON: invalid UTF-8 in string"))?;
+                self.i += 1;
+                return Ok((Cow::Borrowed(s), raw_inner));
+            }
+            if c == b'\\' {
+                break;
+            }
+            self.i += 1;
+        }
+        if self.i >= self.b.len() {
+            return Err(Error::custom("JSON: unterminated string"));
+        }
+        let prefix = std::str::from_utf8(&self.b[inner_start..self.i])
+            .map_err(|_| Error::custom("JSON: invalid UTF-8 in string"))?;
+        let mut out = String::with_capacity(prefix.len() + 16);
+        out.push_str(prefix);
         while self.i < self.b.len() {
             let c = self.b[self.i];
             if c == b'"' {
                 let raw_inner = &self.b[inner_start..self.i];
                 self.i += 1;
-                return Ok((out, raw_inner));
+                return Ok((Cow::Owned(out), raw_inner));
             }
             if c == b'\\' {
                 self.i += 1;
@@ -306,20 +329,37 @@ impl<'a> JParser<'a> {
 
 fn json_escape_str(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
-    for b in s.bytes() {
-        match b {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            0x08 => Some(b"\\b"),
+            0x0c => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
             c if c < 0x20 => {
-                out.extend_from_slice(format!("\\u{c:04x}").as_bytes());
+                if i > start {
+                    out.extend_from_slice(&bytes[start..i]);
+                }
+                let _ = write!(out, "\\u{c:04x}");
+                start = i + 1;
+                continue;
             }
-            c => out.push(c),
+            _ => None,
+        };
+        if let Some(rep) = esc {
+            if i > start {
+                out.extend_from_slice(&bytes[start..i]);
+            }
+            out.extend_from_slice(rep);
+            start = i + 1;
         }
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
     }
     out.push(b'"');
 }
@@ -409,12 +449,12 @@ pub(crate) fn looks_like_book_ndjson(payload: &[u8]) -> bool {
     let JKind::Obj(kvs) = &val.kind else {
         return false;
     };
-    let has_ba = |entries: &[(String, &[u8], JVal<'_>)]| -> bool {
+    let has_ba = |entries: &[(Cow<'_, str>, &[u8], JVal<'_>)]| -> bool {
         let mut has_b = false;
         let mut has_a = false;
         let mut non_empty = false;
         for (k, _, v) in entries {
-            if matches!(k.as_str(), "b" | "bids") && is_level_pair_array(v) {
+            if matches!(k.as_ref(), "b" | "bids") && is_level_pair_array(v) {
                 has_b = true;
                 if let JKind::Arr(a) = &v.kind {
                     if !a.is_empty() {
@@ -422,7 +462,7 @@ pub(crate) fn looks_like_book_ndjson(payload: &[u8]) -> bool {
                     }
                 }
             }
-            if matches!(k.as_str(), "a" | "asks") && is_level_pair_array(v) {
+            if matches!(k.as_ref(), "a" | "asks") && is_level_pair_array(v) {
                 has_a = true;
                 if let JKind::Arr(a) = &v.kind {
                     if !a.is_empty() {
@@ -460,22 +500,27 @@ struct JsonColRecipe {
     omit_if_null: u8,
 }
 
-fn format_json_scalar(
+#[inline]
+fn is_json_scalar_omitted(nulls: Option<&[u8]>, row: usize, rec: &JsonColRecipe) -> bool {
+    rec.omit_if_null != 0 && nulls.is_some_and(|nm| nm[row] != 0)
+}
+
+fn format_json_scalar_into(
     col: &Column,
     nulls: Option<&[u8]>,
     row: usize,
     rec: &JsonColRecipe,
-) -> Option<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> bool {
     if let Some(nm) = nulls {
         if nm[row] != 0 {
-            return if rec.omit_if_null != 0 {
-                None
-            } else {
-                Some(b"null".to_vec())
-            };
+            if rec.omit_if_null != 0 {
+                return false;
+            }
+            out.extend_from_slice(b"null");
+            return true;
         }
     }
-    let mut out = Vec::new();
     match rec.fmt_kind {
         0 => {
             // int
@@ -485,10 +530,10 @@ fn format_json_scalar(
             };
             if rec.quoted != 0 {
                 out.push(b'"');
-                out.extend_from_slice(v.to_string().as_bytes());
+                write_i64(out, v);
                 out.push(b'"');
             } else {
-                out.extend_from_slice(v.to_string().as_bytes());
+                write_i64(out, v);
             }
         }
         1..=3 => {
@@ -498,23 +543,24 @@ fn format_json_scalar(
                 Column::Int64(a) => a[row] as f64,
                 _ => 0.0,
             };
-            let s = match rec.fmt_kind {
-                1 => format_float_fixed(v, rec.fmt_arg0),
-                2 => format_float_trimmed(v, rec.fmt_arg0, rec.fmt_arg1 != 0),
-                _ => v.to_string(),
-            };
             if rec.quoted != 0 {
                 out.push(b'"');
-                out.extend_from_slice(s.as_bytes());
+            }
+            match rec.fmt_kind {
+                1 => write_float_fixed(out, v, rec.fmt_arg0),
+                2 => write_float_trimmed(out, v, rec.fmt_arg0, rec.fmt_arg1 != 0),
+                _ => {
+                    let _ = write!(out, "{v}");
+                }
+            }
+            if rec.quoted != 0 {
                 out.push(b'"');
-            } else {
-                out.extend_from_slice(s.as_bytes());
             }
         }
         4 => {
             // string
             let s = col.str_at(row).unwrap_or("");
-            json_escape_str(s, &mut out);
+            json_escape_str(s, out);
         }
         5 => {
             // bool
@@ -538,7 +584,7 @@ fn format_json_scalar(
             }
         }
     }
-    Some(out)
+    true
 }
 
 fn infer_json_scalar_column(
@@ -584,15 +630,22 @@ fn infer_json_scalar_column(
                 JKind::Str(s) => {
                     non_null += 1;
                     all_bool = false;
-                    // Check if numeric string (e.g. Binance "p":"42150.50")!
-                    if !s.is_empty() && s.parse::<f64>().map(|f| f.is_finite()).unwrap_or(false) {
-                        quoted_num_cnt += 1;
-                        if s.parse::<i64>().is_err() {
+                    // Only attempt numeric string parsing while numeric inference is still possible.
+                    if all_int || all_float {
+                        if !s.is_empty() {
+                            if all_int && s.parse::<i64>().is_ok() {
+                                quoted_num_cnt += 1;
+                            } else if s.parse::<f64>().map(|f| f.is_finite()).unwrap_or(false) {
+                                quoted_num_cnt += 1;
+                                all_int = false;
+                            } else {
+                                all_int = false;
+                                all_float = false;
+                            }
+                        } else {
                             all_int = false;
+                            all_float = false;
                         }
-                    } else {
-                        all_int = false;
-                        all_float = false;
                     }
                 }
                 _ => {
@@ -612,13 +665,18 @@ fn infer_json_scalar_column(
 
     // Don't convert quoted integer strings with leading zeros (like "00123") into ints unless they round-trip.
     let safe_quoted_int = if quoted != 0 && all_int {
+        let mut tmp = Vec::with_capacity(24);
         vals.iter().all(|v| match v {
             Some(JVal {
                 kind: JKind::Str(s),
                 ..
             }) => s
                 .parse::<i64>()
-                .map(|iv| iv.to_string() == *s)
+                .map(|iv| {
+                    tmp.clear();
+                    write_i64(&mut tmp, iv);
+                    tmp.as_slice() == s.as_bytes()
+                })
                 .unwrap_or(false),
             _ => true,
         })
@@ -778,7 +836,7 @@ fn infer_json_scalar_column(
                     kind: JKind::Str(s),
                     ..
                 }) => {
-                    out.push(s.as_str());
+                    out.push(s.as_ref());
                     nm.push(0u8);
                 }
                 _ => {
@@ -962,9 +1020,10 @@ pub(crate) fn port_json_flat(
     for (v, _) in &records {
         if let JKind::Obj(kvs) = &v.kind {
             for (k, k_raw, _) in kvs {
-                if !key_idx.contains_key(k) {
-                    key_idx.insert(k.clone(), keys.len());
-                    keys.push((k.clone(), k_raw.to_vec()));
+                if !key_idx.contains_key(k.as_ref()) {
+                    let ks = k.as_ref().to_owned();
+                    key_idx.insert(ks.clone(), keys.len());
+                    keys.push((ks, k_raw.to_vec()));
                 }
             }
         }
@@ -979,7 +1038,7 @@ pub(crate) fn port_json_flat(
     for (ri, (v, _)) in records.iter().enumerate() {
         if let JKind::Obj(kvs) = &v.kind {
             for (k, _, val) in kvs {
-                if let Some(&ci) = key_idx.get(k) {
+                if let Some(&ci) = key_idx.get(k.as_ref()) {
                     col_vals[ci][ri] = Some(val);
                 }
             }
@@ -999,6 +1058,9 @@ pub(crate) fn port_json_flat(
     // Build sparse cell exceptions and line exceptions by reconstructing each record!
     let mut cell_exc: Vec<(usize, usize, &[u8])> = Vec::new();
     let mut line_exc: Vec<(usize, &[u8])> = Vec::new();
+    let mut trial = Vec::with_capacity(256);
+    let mut cell_buf = Vec::with_capacity(64);
+    let mut row_cell_exc: Vec<(usize, &[u8])> = Vec::new();
     for (ri, (v, raw_rec)) in records.iter().enumerate() {
         let JKind::Obj(kvs) = &v.kind else {
             line_exc.push((ri, raw_rec));
@@ -1008,7 +1070,7 @@ pub(crate) fn port_json_flat(
         let mut canonical_order = true;
         let mut last_ci: Option<usize> = None;
         for (k, k_raw, _) in kvs {
-            let Some(&ci) = key_idx.get(k) else {
+            let Some(&ci) = key_idx.get(k.as_ref()) else {
                 canonical_order = false;
                 break;
             };
@@ -1029,22 +1091,28 @@ pub(crate) fn port_json_flat(
             continue;
         }
         // Try reconstructing with recipe + per-cell raw tokens; verify exact equality against raw_rec.
-        let mut trial = Vec::with_capacity(raw_rec.len() + 16);
+        trial.clear();
         trial.push(b'{');
         let mut first = true;
-        let mut row_cell_exc: Vec<(usize, &[u8])> = Vec::new();
+        row_cell_exc.clear();
         let mut structural_mismatch = false;
         for ci in 0..ncols {
-            let emitted =
-                format_json_scalar(&columns[ci].1, columns[ci].2.as_deref(), ri, &recipes[ci]);
+            cell_buf.clear();
+            let emitted = format_json_scalar_into(
+                &columns[ci].1,
+                columns[ci].2.as_deref(),
+                ri,
+                &recipes[ci],
+                &mut cell_buf,
+            );
             let orig = col_vals[ci][ri];
             match (emitted, orig) {
-                (None, None) => continue,
-                (Some(_), None) | (None, Some(_)) => {
+                (false, None) => continue,
+                (true, None) | (false, Some(_)) => {
                     structural_mismatch = true;
                     break;
                 }
-                (Some(em), Some(orig_v)) => {
+                (true, Some(orig_v)) => {
                     if !first {
                         trial.extend_from_slice(&item_sep);
                     }
@@ -1053,11 +1121,11 @@ pub(crate) fn port_json_flat(
                     trial.extend_from_slice(&recipes[ci].key_raw);
                     trial.push(b'"');
                     trial.extend_from_slice(&kv_sep);
-                    if em.as_slice() != orig_v.raw {
+                    if cell_buf.as_slice() != orig_v.raw {
                         row_cell_exc.push((ci, orig_v.raw));
                         trial.extend_from_slice(orig_v.raw);
                     } else {
-                        trial.extend_from_slice(&em);
+                        trial.extend_from_slice(&cell_buf);
                     }
                 }
             }
@@ -1066,11 +1134,13 @@ pub(crate) fn port_json_flat(
         if structural_mismatch || trial.as_slice() != *raw_rec {
             line_exc.push((ri, raw_rec));
         } else {
-            for (ci, tok) in row_cell_exc {
+            for &(ci, tok) in &row_cell_exc {
                 cell_exc.push((ri, ci, tok));
             }
         }
     }
+    drop(col_vals);
+    drop(records);
 
     // Encode recipe (Kind 2).
     let mut recipe = Vec::new();
@@ -1233,7 +1303,7 @@ pub(crate) fn revert_json_flat(file: &File, env: &RevertEnvelope) -> Result<Vec<
                 ce_i += 1;
             } else {
                 let bc = &batch.columns()[ci];
-                if let Some(em) = format_json_scalar(bc.data(), bc.nulls(), ri, rec) {
+                if !is_json_scalar_omitted(bc.nulls(), ri, rec) {
                     if !first {
                         out.extend_from_slice(item_sep);
                     }
@@ -1242,7 +1312,7 @@ pub(crate) fn revert_json_flat(file: &File, env: &RevertEnvelope) -> Result<Vec<
                     out.extend_from_slice(&rec.key_raw);
                     out.push(b'"');
                     out.extend_from_slice(kv_sep);
-                    out.extend_from_slice(&em);
+                    format_json_scalar_into(bc.data(), bc.nulls(), ri, rec, &mut out);
                 }
             }
         }
@@ -1300,20 +1370,19 @@ fn extract_level_pair<'a>(item: &'a JVal<'a>) -> Option<LevelPair<'a>> {
     })
 }
 
-fn format_level_num(v: f64, fk: u8, a0: u8, a1: u8, quoted: bool) -> Vec<u8> {
-    let s = match fk {
-        1 => format_float_fixed(v, a0),
-        2 => format_float_trimmed(v, a0, a1 != 0),
-        _ => v.to_string(),
-    };
+fn format_level_num_into(v: f64, fk: u8, a0: u8, a1: u8, quoted: bool, out: &mut Vec<u8>) {
     if quoted {
-        let mut out = Vec::with_capacity(s.len() + 2);
         out.push(b'"');
-        out.extend_from_slice(s.as_bytes());
+    }
+    match fk {
+        1 => write_float_fixed(out, v, a0),
+        2 => write_float_trimmed(out, v, a0, a1 != 0),
+        _ => {
+            let _ = write!(out, "{v}");
+        }
+    }
+    if quoted {
         out.push(b'"');
-        out
-    } else {
-        s.into_bytes()
     }
 }
 
@@ -1408,19 +1477,19 @@ pub(crate) fn port_json_book(
         ar: Vec<u8>,
         lsep: Vec<u8>,
     }
-    let find_ba = |kvs: &[(String, &[u8], JVal<'_>)]| -> Option<BaInfo> {
+    let find_ba = |kvs: &[(Cow<'_, str>, &[u8], JVal<'_>)]| -> Option<BaInfo> {
         let (mut bk, mut br, mut ak, mut ar) = (None, None, None, None);
         let mut lsep = b",".to_vec();
         for (k, kr, v) in kvs {
-            if matches!(k.as_str(), "b" | "bids") && is_level_pair_array(v) {
-                bk = Some(k.clone());
+            if matches!(k.as_ref(), "b" | "bids") && is_level_pair_array(v) {
+                bk = Some(k.as_ref().to_owned());
                 br = Some(kr.to_vec());
                 let ls = detect_level_sep(v);
                 if !ls.is_empty() {
                     lsep = ls;
                 }
-            } else if matches!(k.as_str(), "a" | "asks") && is_level_pair_array(v) {
-                ak = Some(k.clone());
+            } else if matches!(k.as_ref(), "a" | "asks") && is_level_pair_array(v) {
+                ak = Some(k.as_ref().to_owned());
                 ar = Some(kr.to_vec());
                 if lsep == b"," {
                     let ls = detect_level_sep(v);
@@ -1449,7 +1518,7 @@ pub(crate) fn port_json_book(
         for (k, kr, v) in first_kvs {
             if let JKind::Obj(inner) = &v.kind {
                 if let Some(ba) = find_ba(inner) {
-                    nested_key = k.clone();
+                    nested_key = k.as_ref().to_owned();
                     nested_key_raw = kr.to_vec();
                     bids_key = ba.bk;
                     bids_key_raw = ba.br;
@@ -1484,7 +1553,7 @@ pub(crate) fn port_json_book(
     let mut scalar_keys: Vec<(bool, String, Vec<u8>)> = Vec::new(); // (is_nested, key, key_raw)
 
     for (k, kr, v) in first_kvs {
-        if !nested_key.is_empty() && *k == nested_key {
+        if !nested_key.is_empty() && k.as_ref() == nested_key.as_str() {
             top_protos.push(SlotProto {
                 slot_kind: 1,
                 key_raw: kr.to_vec(),
@@ -1492,13 +1561,13 @@ pub(crate) fn port_json_book(
             });
             if let JKind::Obj(inner) = &v.kind {
                 for (ik, ikr, _) in inner {
-                    if *ik == bids_key {
+                    if ik.as_ref() == bids_key.as_str() {
                         nested_protos.push(SlotProto {
                             slot_kind: 2,
                             key_raw: ikr.to_vec(),
                             scalar_idx: 0,
                         });
-                    } else if *ik == asks_key {
+                    } else if ik.as_ref() == asks_key.as_str() {
                         nested_protos.push(SlotProto {
                             slot_kind: 3,
                             key_raw: ikr.to_vec(),
@@ -1506,7 +1575,7 @@ pub(crate) fn port_json_book(
                         });
                     } else {
                         let si = scalar_keys.len();
-                        scalar_keys.push((true, ik.clone(), ikr.to_vec()));
+                        scalar_keys.push((true, ik.as_ref().to_owned(), ikr.to_vec()));
                         nested_protos.push(SlotProto {
                             slot_kind: 0,
                             key_raw: ikr.to_vec(),
@@ -1515,13 +1584,13 @@ pub(crate) fn port_json_book(
                     }
                 }
             }
-        } else if nested_key.is_empty() && *k == bids_key {
+        } else if nested_key.is_empty() && k.as_ref() == bids_key.as_str() {
             top_protos.push(SlotProto {
                 slot_kind: 2,
                 key_raw: kr.to_vec(),
                 scalar_idx: 0,
             });
-        } else if nested_key.is_empty() && *k == asks_key {
+        } else if nested_key.is_empty() && k.as_ref() == asks_key.as_str() {
             top_protos.push(SlotProto {
                 slot_kind: 3,
                 key_raw: kr.to_vec(),
@@ -1529,7 +1598,7 @@ pub(crate) fn port_json_book(
             });
         } else {
             let si = scalar_keys.len();
-            scalar_keys.push((false, k.clone(), kr.to_vec()));
+            scalar_keys.push((false, k.as_ref().to_owned(), kr.to_vec()));
             top_protos.push(SlotProto {
                 slot_kind: 0,
                 key_raw: kr.to_vec(),
@@ -1540,6 +1609,17 @@ pub(crate) fn port_json_book(
 
     let n_scalars = scalar_keys.len();
     let num_messages = parsed.len();
+
+    // Index top-level and nested scalar keys once so each message maps scalars in O(S) instead of O(S^2).
+    let mut top_scalar_map: HashMap<&str, usize> = HashMap::with_capacity(n_scalars);
+    let mut nested_scalar_map: HashMap<&str, usize> = HashMap::with_capacity(n_scalars);
+    for (si, (is_n, sk, _)) in scalar_keys.iter().enumerate() {
+        if *is_n {
+            nested_scalar_map.entry(sk.as_str()).or_insert(si);
+        } else {
+            top_scalar_map.entry(sk.as_str()).or_insert(si);
+        }
+    }
 
     // Expand all messages into level rows.
     let mut msg_idx_col: Vec<i64> = Vec::new();
@@ -1556,6 +1636,7 @@ pub(crate) fn port_json_book(
     let mut total_levels = 0usize;
     let mut empty_msgs: Vec<(usize, &[u8])> = Vec::new();
     let mut msg_row_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_messages);
+    let mut msg_scalars: Vec<Option<&JVal<'_>>> = vec![None; n_scalars];
 
     for (mi, v) in parsed.iter().enumerate() {
         let row_start = msg_idx_col.len();
@@ -1564,21 +1645,29 @@ pub(crate) fn port_json_book(
             msg_row_ranges.push((row_start, row_start));
             continue;
         };
-        let nested_kvs: Option<&[(String, &[u8], JVal<'_>)]> = if !nested_key.is_empty() {
-            top_kvs.iter().find_map(|(k, _, val)| {
-                if *k == nested_key {
-                    if let JKind::Obj(inner) = &val.kind {
-                        Some(inner.as_slice())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+        msg_scalars.fill(None);
+        let mut nested_kvs = None;
+        for (k, _, val) in top_kvs {
+            if !nested_key.is_empty() && nested_kvs.is_none() && k.as_ref() == nested_key.as_str() {
+                if let JKind::Obj(inner) = &val.kind {
+                    nested_kvs = Some(inner.as_slice());
                 }
-            })
-        } else {
-            None
-        };
+            }
+            if let Some(&si) = top_scalar_map.get(k.as_ref()) {
+                if msg_scalars[si].is_none() {
+                    msg_scalars[si] = Some(val);
+                }
+            }
+        }
+        if let Some(inner) = nested_kvs {
+            for (k, _, val) in inner {
+                if let Some(&si) = nested_scalar_map.get(k.as_ref()) {
+                    if msg_scalars[si].is_none() {
+                        msg_scalars[si] = Some(val);
+                    }
+                }
+            }
+        }
         let ba_container = if !nested_key.is_empty() {
             nested_kvs.unwrap_or(&[])
         } else {
@@ -1587,27 +1676,15 @@ pub(crate) fn port_json_book(
         let mut bids_arr: Option<&[JVal<'_>]> = None;
         let mut asks_arr: Option<&[JVal<'_>]> = None;
         for (k, _, val) in ba_container {
-            if *k == bids_key {
+            if k.as_ref() == bids_key.as_str() {
                 if let JKind::Arr(a) = &val.kind {
                     bids_arr = Some(a.as_slice());
                 }
-            } else if *k == asks_key {
+            } else if k.as_ref() == asks_key.as_str() {
                 if let JKind::Arr(a) = &val.kind {
                     asks_arr = Some(a.as_slice());
                 }
             }
-        }
-
-        let mut msg_scalars: Vec<Option<&JVal<'_>>> = vec![None; n_scalars];
-        for (si, (is_n, sk, _)) in scalar_keys.iter().enumerate() {
-            let src = if *is_n {
-                nested_kvs.unwrap_or(&[])
-            } else {
-                top_kvs.as_slice()
-            };
-            msg_scalars[si] = src
-                .iter()
-                .find_map(|(k, _, val)| if k == sk { Some(val) } else { None });
         }
 
         for (arr_opt, is_ask) in [(bids_arr, false), (asks_arr, true)] {
@@ -1677,25 +1754,17 @@ pub(crate) fn port_json_book(
     used_names.insert("price".to_string());
     used_names.insert("qty".to_string());
 
-    let mut batch_cols: Vec<(String, Column)> = Vec::with_capacity(n_scalars + 4);
-    let mut null_masks: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut scalar_cols_ref: Vec<(Column, Option<Vec<u8>>, JsonColRecipe)> =
+    let mut scalar_cols: Vec<(String, Column, Option<Vec<u8>>, JsonColRecipe)> =
         Vec::with_capacity(n_scalars);
-    batch_cols.push(("msg_idx".to_string(), Column::Int64(msg_idx_col)));
-
     for si in 0..n_scalars {
         let cname = sanitize_col_name(&scalar_keys[si].1, &mut used_names);
         let (name, col, nm, rec) =
             infer_json_scalar_column(cname, scalar_keys[si].2.clone(), &scalar_row_vals[si]);
-        if let Some(ref m) = nm {
-            null_masks.push((name.clone(), m.clone()));
-        }
-        batch_cols.push((name, col.clone()));
-        scalar_cols_ref.push((col, nm, rec));
+        scalar_cols.push((name, col, nm, rec));
     }
-    batch_cols.push(("side".to_string(), Column::Bool(side_col.clone())));
-    batch_cols.push(("price".to_string(), Column::raw_f64(price_col.clone())));
-    batch_cols.push(("qty".to_string(), Column::raw_f64(qty_col.clone())));
+    drop(msg_scalars);
+    drop(scalar_row_vals);
+    drop(parsed);
 
     // Build final top_slots and nested_slots with column indices into batch_cols (scalar si -> col_idx 1 + si).
     let top_slots: Vec<BookSlot> = top_protos
@@ -1709,7 +1778,7 @@ pub(crate) fn port_json_book(
                 0
             },
             col_rec: if sp.slot_kind == 0 {
-                Some(scalar_cols_ref[sp.scalar_idx].2.clone())
+                Some(scalar_cols[sp.scalar_idx].3.clone())
             } else {
                 None
             },
@@ -1726,7 +1795,7 @@ pub(crate) fn port_json_book(
                 0
             },
             col_rec: if sp.slot_kind == 0 {
-                Some(scalar_cols_ref[sp.scalar_idx].2.clone())
+                Some(scalar_cols[sp.scalar_idx].3.clone())
             } else {
                 None
             },
@@ -1736,11 +1805,15 @@ pub(crate) fn port_json_book(
     // Check every message & level against reconstructed output to record minimal sparse exceptions!
     let mut level_exc: Vec<(usize, u8, &[u8])> = Vec::new();
     let mut msg_exc: Vec<(usize, &[u8])> = Vec::new();
+    let mut trial = Vec::with_capacity(512);
+    let mut lvl_buf = Vec::with_capacity(32);
+    let mut cur_lvl_exc: Vec<(usize, u8)> = Vec::new();
 
     let emit_levels = |r0: usize,
                        r1: usize,
                        want_ask: bool,
                        out: &mut Vec<u8>,
+                       lvl_buf: &mut Vec<u8>,
                        cur_lvl_exc: &mut Vec<(usize, u8)>| {
         out.push(b'[');
         let mut first = true;
@@ -1753,20 +1826,29 @@ pub(crate) fn port_json_book(
             }
             first = false;
             out.push(b'[');
-            let px_em = format_level_num(price_col[ri], pfk, pa0, pa1, (level_quoted & 1) != 0);
-            if px_em.as_slice() != raw_px_tokens[ri] {
+            lvl_buf.clear();
+            format_level_num_into(
+                price_col[ri],
+                pfk,
+                pa0,
+                pa1,
+                (level_quoted & 1) != 0,
+                lvl_buf,
+            );
+            if lvl_buf.as_slice() != raw_px_tokens[ri] {
                 cur_lvl_exc.push((ri, 0));
                 out.extend_from_slice(raw_px_tokens[ri]);
             } else {
-                out.extend_from_slice(&px_em);
+                out.extend_from_slice(lvl_buf);
             }
             out.extend_from_slice(&level_sep);
-            let qty_em = format_level_num(qty_col[ri], qfk, qa0, qa1, (level_quoted & 2) != 0);
-            if qty_em.as_slice() != raw_qty_tokens[ri] {
+            lvl_buf.clear();
+            format_level_num_into(qty_col[ri], qfk, qa0, qa1, (level_quoted & 2) != 0, lvl_buf);
+            if lvl_buf.as_slice() != raw_qty_tokens[ri] {
                 cur_lvl_exc.push((ri, 1));
                 out.extend_from_slice(raw_qty_tokens[ri]);
             } else {
-                out.extend_from_slice(&qty_em);
+                out.extend_from_slice(lvl_buf);
             }
             out.push(b']');
         }
@@ -1779,20 +1861,16 @@ pub(crate) fn port_json_book(
             // Already recorded in empty_msgs.
             continue;
         }
-        let mut trial = Vec::with_capacity(lines[mi].0.len() + 32);
-        let mut cur_lvl_exc: Vec<(usize, u8)> = Vec::new();
+        trial.clear();
+        cur_lvl_exc.clear();
         trial.push(b'{');
         let mut first_top = true;
         for slot in &top_slots {
             match slot.slot_kind {
                 0 => {
                     let si = slot.col_idx - 1;
-                    if let Some(em) = format_json_scalar(
-                        &scalar_cols_ref[si].0,
-                        scalar_cols_ref[si].1.as_deref(),
-                        r0,
-                        slot.col_rec.as_ref().unwrap(),
-                    ) {
+                    let rec = slot.col_rec.as_ref().unwrap();
+                    if !is_json_scalar_omitted(scalar_cols[si].2.as_deref(), r0, rec) {
                         if !first_top {
                             trial.extend_from_slice(&item_sep);
                         }
@@ -1801,7 +1879,13 @@ pub(crate) fn port_json_book(
                         trial.extend_from_slice(&slot.key_raw);
                         trial.push(b'"');
                         trial.extend_from_slice(&kv_sep);
-                        trial.extend_from_slice(&em);
+                        format_json_scalar_into(
+                            &scalar_cols[si].1,
+                            scalar_cols[si].2.as_deref(),
+                            r0,
+                            rec,
+                            &mut trial,
+                        );
                     }
                 }
                 1 => {
@@ -1819,12 +1903,8 @@ pub(crate) fn port_json_book(
                         match islot.slot_kind {
                             0 => {
                                 let si = islot.col_idx - 1;
-                                if let Some(em) = format_json_scalar(
-                                    &scalar_cols_ref[si].0,
-                                    scalar_cols_ref[si].1.as_deref(),
-                                    r0,
-                                    islot.col_rec.as_ref().unwrap(),
-                                ) {
+                                let rec = islot.col_rec.as_ref().unwrap();
+                                if !is_json_scalar_omitted(scalar_cols[si].2.as_deref(), r0, rec) {
                                     if !first_in {
                                         trial.extend_from_slice(&item_sep);
                                     }
@@ -1833,7 +1913,13 @@ pub(crate) fn port_json_book(
                                     trial.extend_from_slice(&islot.key_raw);
                                     trial.push(b'"');
                                     trial.extend_from_slice(&kv_sep);
-                                    trial.extend_from_slice(&em);
+                                    format_json_scalar_into(
+                                        &scalar_cols[si].1,
+                                        scalar_cols[si].2.as_deref(),
+                                        r0,
+                                        rec,
+                                        &mut trial,
+                                    );
                                 }
                             }
                             2 => {
@@ -1845,7 +1931,14 @@ pub(crate) fn port_json_book(
                                 trial.extend_from_slice(&islot.key_raw);
                                 trial.push(b'"');
                                 trial.extend_from_slice(&kv_sep);
-                                emit_levels(r0, r1, false, &mut trial, &mut cur_lvl_exc);
+                                emit_levels(
+                                    r0,
+                                    r1,
+                                    false,
+                                    &mut trial,
+                                    &mut lvl_buf,
+                                    &mut cur_lvl_exc,
+                                );
                             }
                             3 => {
                                 if !first_in {
@@ -1856,7 +1949,14 @@ pub(crate) fn port_json_book(
                                 trial.extend_from_slice(&islot.key_raw);
                                 trial.push(b'"');
                                 trial.extend_from_slice(&kv_sep);
-                                emit_levels(r0, r1, true, &mut trial, &mut cur_lvl_exc);
+                                emit_levels(
+                                    r0,
+                                    r1,
+                                    true,
+                                    &mut trial,
+                                    &mut lvl_buf,
+                                    &mut cur_lvl_exc,
+                                );
                             }
                             _ => {}
                         }
@@ -1872,7 +1972,7 @@ pub(crate) fn port_json_book(
                     trial.extend_from_slice(&slot.key_raw);
                     trial.push(b'"');
                     trial.extend_from_slice(&kv_sep);
-                    emit_levels(r0, r1, false, &mut trial, &mut cur_lvl_exc);
+                    emit_levels(r0, r1, false, &mut trial, &mut lvl_buf, &mut cur_lvl_exc);
                 }
                 3 => {
                     if !first_top {
@@ -1883,7 +1983,7 @@ pub(crate) fn port_json_book(
                     trial.extend_from_slice(&slot.key_raw);
                     trial.push(b'"');
                     trial.extend_from_slice(&kv_sep);
-                    emit_levels(r0, r1, true, &mut trial, &mut cur_lvl_exc);
+                    emit_levels(r0, r1, true, &mut trial, &mut lvl_buf, &mut cur_lvl_exc);
                 }
                 _ => {}
             }
@@ -1894,7 +1994,7 @@ pub(crate) fn port_json_book(
             msg_exc.push((mi, lines[mi].0));
         } else {
             cur_lvl_exc.sort_unstable();
-            for (ri, fld) in cur_lvl_exc {
+            for &(ri, fld) in &cur_lvl_exc {
                 let tok = if fld == 0 {
                     raw_px_tokens[ri]
                 } else {
@@ -1904,6 +2004,25 @@ pub(crate) fn port_json_book(
             }
         }
     }
+
+    drop(raw_px_tokens);
+    drop(raw_qty_tokens);
+    drop(msg_row_ranges);
+    drop(lines);
+
+    // Assemble Batch by moving full columns directly (no full-column deep clones).
+    let mut batch_cols: Vec<(String, Column)> = Vec::with_capacity(n_scalars + 4);
+    let mut null_masks: Vec<(String, Vec<u8>)> = Vec::new();
+    batch_cols.push(("msg_idx".to_string(), Column::Int64(msg_idx_col)));
+    for (name, col, nm, _) in scalar_cols {
+        if let Some(m) = nm {
+            null_masks.push((name.clone(), m));
+        }
+        batch_cols.push((name, col));
+    }
+    batch_cols.push(("side".to_string(), Column::Bool(side_col)));
+    batch_cols.push(("price".to_string(), Column::raw_f64(price_col)));
+    batch_cols.push(("qty".to_string(), Column::raw_f64(qty_col)));
 
     // Encode Kind 3 recipe.
     let encode_slots = |out: &mut Vec<u8>, slots: &[BookSlot]| {
@@ -2051,11 +2170,11 @@ pub(crate) fn revert_json_book(file: &File, env: &RevertEnvelope) -> Result<Vec<
     let e = &env.exceptions;
     let mut epos = 0usize;
     let n_empty = read_uv(e, &mut epos)? as usize;
-    let mut empty_msgs: HashMap<usize, &[u8]> = HashMap::with_capacity(n_empty);
+    let mut empty_msgs: Vec<(usize, &[u8])> = Vec::with_capacity(n_empty);
     let mut cur = 0usize;
     for _ in 0..n_empty {
         cur += read_uv(e, &mut epos)? as usize;
-        empty_msgs.insert(cur, read_bytes(e, &mut epos)?);
+        empty_msgs.push((cur, read_bytes(e, &mut epos)?));
     }
     let n_lexc = read_uv(e, &mut epos)? as usize;
     let mut level_exc: HashMap<(usize, u8), &[u8]> = HashMap::with_capacity(n_lexc);
@@ -2067,11 +2186,11 @@ pub(crate) fn revert_json_book(file: &File, env: &RevertEnvelope) -> Result<Vec<
         level_exc.insert((cur, fld), tok);
     }
     let n_mexc = read_uv(e, &mut epos)? as usize;
-    let mut msg_exc: HashMap<usize, &[u8]> = HashMap::with_capacity(n_mexc);
+    let mut msg_exc: Vec<(usize, &[u8])> = Vec::with_capacity(n_mexc);
     cur = 0;
     for _ in 0..n_mexc {
         cur += read_uv(e, &mut epos)? as usize;
-        msg_exc.insert(cur, read_bytes(e, &mut epos)?);
+        msg_exc.push((cur, read_bytes(e, &mut epos)?));
     }
 
     let batch = file.query().floats(true).finish()?;
@@ -2110,6 +2229,7 @@ pub(crate) fn revert_json_book(file: &File, env: &RevertEnvelope) -> Result<Vec<
         }
     }
 
+    let has_level_exc = !level_exc.is_empty();
     let emit_levels = |r0: usize, r1: usize, want_ask: bool, out: &mut Vec<u8>| {
         out.push(b'[');
         let mut first = true;
@@ -2122,28 +2242,24 @@ pub(crate) fn revert_json_book(file: &File, env: &RevertEnvelope) -> Result<Vec<
             }
             first = false;
             out.push(b'[');
-            if let Some(&tok) = level_exc.get(&(k, 0)) {
-                out.extend_from_slice(tok);
+            if has_level_exc {
+                if let Some(&tok) = level_exc.get(&(k, 0)) {
+                    out.extend_from_slice(tok);
+                } else {
+                    format_level_num_into(price[k], pfk, pa0, pa1, (level_quoted & 1) != 0, out);
+                }
             } else {
-                out.extend_from_slice(&format_level_num(
-                    price[k],
-                    pfk,
-                    pa0,
-                    pa1,
-                    (level_quoted & 1) != 0,
-                ));
+                format_level_num_into(price[k], pfk, pa0, pa1, (level_quoted & 1) != 0, out);
             }
             out.extend_from_slice(level_sep);
-            if let Some(&tok) = level_exc.get(&(k, 1)) {
-                out.extend_from_slice(tok);
+            if has_level_exc {
+                if let Some(&tok) = level_exc.get(&(k, 1)) {
+                    out.extend_from_slice(tok);
+                } else {
+                    format_level_num_into(qty[k], qfk, qa0, qa1, (level_quoted & 2) != 0, out);
+                }
             } else {
-                out.extend_from_slice(&format_level_num(
-                    qty[k],
-                    qfk,
-                    qa0,
-                    qa1,
-                    (level_quoted & 2) != 0,
-                ));
+                format_level_num_into(qty[k], qfk, qa0, qa1, (level_quoted & 2) != 0, out);
             }
             out.push(b']');
         }
@@ -2154,16 +2270,26 @@ pub(crate) fn revert_json_book(file: &File, env: &RevertEnvelope) -> Result<Vec<
     if has_bom {
         out.extend_from_slice(&[0xef, 0xbb, 0xbf]);
     }
+    let mut empty_i = 0usize;
+    let mut mexc_i = 0usize;
     for (mi, &(r0, r1)) in ranges.iter().enumerate().take(num_messages) {
         if mi > 0 {
             out.extend_from_slice(line_sep);
         }
-        if let Some(&raw) = msg_exc.get(&mi) {
-            out.extend_from_slice(raw);
+        while mexc_i < msg_exc.len() && msg_exc[mexc_i].0 < mi {
+            mexc_i += 1;
+        }
+        while empty_i < empty_msgs.len() && empty_msgs[empty_i].0 < mi {
+            empty_i += 1;
+        }
+        if mexc_i < msg_exc.len() && msg_exc[mexc_i].0 == mi {
+            out.extend_from_slice(msg_exc[mexc_i].1);
+            mexc_i += 1;
             continue;
         }
-        if let Some(&raw) = empty_msgs.get(&mi) {
-            out.extend_from_slice(raw);
+        if empty_i < empty_msgs.len() && empty_msgs[empty_i].0 == mi {
+            out.extend_from_slice(empty_msgs[empty_i].1);
+            empty_i += 1;
             continue;
         }
         out.push(b'{');
@@ -2172,12 +2298,8 @@ pub(crate) fn revert_json_book(file: &File, env: &RevertEnvelope) -> Result<Vec<
             match slot.slot_kind {
                 0 => {
                     let bc = &batch.columns()[slot.col_idx];
-                    if let Some(em) = format_json_scalar(
-                        bc.data(),
-                        bc.nulls(),
-                        r0,
-                        slot.col_rec.as_ref().unwrap(),
-                    ) {
+                    let rec = slot.col_rec.as_ref().unwrap();
+                    if !is_json_scalar_omitted(bc.nulls(), r0, rec) {
                         if !first_top {
                             out.extend_from_slice(item_sep);
                         }
@@ -2186,7 +2308,7 @@ pub(crate) fn revert_json_book(file: &File, env: &RevertEnvelope) -> Result<Vec<
                         out.extend_from_slice(&slot.key_raw);
                         out.push(b'"');
                         out.extend_from_slice(kv_sep);
-                        out.extend_from_slice(&em);
+                        format_json_scalar_into(bc.data(), bc.nulls(), r0, rec, &mut out);
                     }
                 }
                 1 => {
@@ -2204,12 +2326,8 @@ pub(crate) fn revert_json_book(file: &File, env: &RevertEnvelope) -> Result<Vec<
                         match islot.slot_kind {
                             0 => {
                                 let bc = &batch.columns()[islot.col_idx];
-                                if let Some(em) = format_json_scalar(
-                                    bc.data(),
-                                    bc.nulls(),
-                                    r0,
-                                    islot.col_rec.as_ref().unwrap(),
-                                ) {
+                                let rec = islot.col_rec.as_ref().unwrap();
+                                if !is_json_scalar_omitted(bc.nulls(), r0, rec) {
                                     if !first_in {
                                         out.extend_from_slice(item_sep);
                                     }
@@ -2218,7 +2336,13 @@ pub(crate) fn revert_json_book(file: &File, env: &RevertEnvelope) -> Result<Vec<
                                     out.extend_from_slice(&islot.key_raw);
                                     out.push(b'"');
                                     out.extend_from_slice(kv_sep);
-                                    out.extend_from_slice(&em);
+                                    format_json_scalar_into(
+                                        bc.data(),
+                                        bc.nulls(),
+                                        r0,
+                                        rec,
+                                        &mut out,
+                                    );
                                 }
                             }
                             2 => {

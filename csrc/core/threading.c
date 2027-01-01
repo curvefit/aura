@@ -21,7 +21,8 @@ static WorkerScratch *tls_ws_take(void) {
 static void tls_ws_give(WorkerScratch *ws) {
     if (!ws) return;
     if (ws->bk_cap > (1LL << 22) || ws->row_cap > (1LL << 21)) { ws_free(ws); free(ws); return; }
-    if (aura_tls_get(g_ws_key) || aura_tls_set(g_ws_key, ws) != 0) {
+    ws_trim_for_tls(ws);
+    if (ws_mem_bytes(ws) > WS_TLS_MAX_BYTES || aura_tls_get(g_ws_key) || aura_tls_set(g_ws_key, ws) != 0) {
         ws_free(ws); free(ws);
     }
 }
@@ -113,4 +114,26 @@ static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int
         if (aura_thread_create(&th[i], worker, arg) == 0) started++;
     worker(arg);
     for (int i = 0; i < started; i++) aura_thread_join(th[i]);
+}
+
+/* Thresholded pool dispatch: avoid waking sleeping worker threads when total work is too small to amortize
+   futex/condvar wakeup and cache transfer, and cap active threads so each gets at least min_per_thread bytes. */
+static void run_pool_job_work(void *(*worker)(void *), void *arg, int64_t nitems, int64_t work_bytes,
+                              int64_t min_per_thread, int32_t nthreads) {
+    if (nitems <= 0) return;
+    if (nitems == 1 || nthreads == 1 || (min_per_thread > 0 && work_bytes < 2 * min_per_thread)) {
+        worker(arg);
+        return;
+    }
+    int32_t nt = nthreads > 0 ? nthreads : aura_cpu_count();
+    if (nt < 1) nt = 1;
+    if (min_per_thread > 0) {
+        int64_t max_t = work_bytes / min_per_thread;
+        if (max_t < 2) {
+            worker(arg);
+            return;
+        }
+        if (nt > max_t) nt = (int32_t)max_t;
+    }
+    run_pool_job(worker, arg, nitems, nt);
 }

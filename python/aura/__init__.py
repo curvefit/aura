@@ -1718,8 +1718,7 @@ def _core_read(f: _File, names: Sequence[str] | None, start: Any, end: Any, *, v
     o = _options(names, start, end, view, flags, threads, verify_crc, keep, depth, where, rows)
     pool = None
     if pa is not None:
-        fi = AuraFileInfoC()
-        if f.lib.aura_file_info(f.ptr, byref(fi)) == 0 and 8 * max(fi.rows, fi.level_rows) >= _POOL_MIN_BYTES:
+        if 8 * max(f.lib.aura_file_parent_rows(f.ptr), f.lib.aura_file_child_rows(f.ptr)) >= _POOL_MIN_BYTES:
             pool = _pool_allocator()
     if pool is not None:
         o.allocator = ctypes.pointer(pool)

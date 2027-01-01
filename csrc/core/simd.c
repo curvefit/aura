@@ -104,11 +104,15 @@ static AURA_TGT_AVX2 void prefix_xor_avx2(const int64_t *restrict flips, uint8_t
     __m128i carry = _mm_set1_epi8((char)(seed & 1));
     int64_t i = 1;
     for (; i + 16 <= n; i += 16) {
-        /* Pack 16 int64 0/1 flips -> 16 bytes -> 16-bit mask */
-        uint8_t tmp[16];
-        for (int j = 0; j < 16; j++) tmp[j] = (uint8_t)(flips[i + j] & 1);
-        __m128i pk = _mm_loadu_si128((const __m128i *)tmp);
-        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_slli_epi16(pk, 7));
+        /* Extract bit 0 of 16 int64 flips directly in AVX2 registers -> 16-bit mask (zero stack bounce) */
+        __m256i v0 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 0)), 63);
+        __m256i v1 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 4)), 63);
+        __m256i v2 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 8)), 63);
+        __m256i v3 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 12)), 63);
+        uint32_t m = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v0))
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v1)) << 4)
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v2)) << 8)
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v3)) << 12);
         uint32_t px = (uint32_t)_mm_cvtsi128_si32(_mm_clmulepi64_si128(_mm_cvtsi32_si128((int)m), ones, 0));
         __m128i bvec = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)px), shuf_b);
         __m128i res  = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(bvec, bit_lut), bit_lut), _mm_set1_epi8(1));
@@ -170,10 +174,14 @@ static AURA_TGT_AVX2 int64_t prefix_xor_bitmap_avx2(const int64_t *restrict flip
     int64_t i = 0;
     const __m128i ones = _mm_set1_epi8(-1);
     for (; i + 16 <= n; i += 16) {
-        uint8_t tmp[16];
-        for (int j = 0; j < 16; j++) tmp[j] = (uint8_t)(flips[i + j] & 1);
-        __m128i pk = _mm_loadu_si128((const __m128i *)tmp);
-        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_slli_epi16(pk, 7));
+        __m256i v0 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 0)), 63);
+        __m256i v1 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 4)), 63);
+        __m256i v2 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 8)), 63);
+        __m256i v3 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 12)), 63);
+        uint32_t m = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v0))
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v1)) << 4)
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v2)) << 8)
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v3)) << 12);
         uint32_t px = (uint32_t)_mm_cvtsi128_si32(_mm_clmulepi64_si128(_mm_cvtsi32_si128((int)m), ones, 0));
         uint16_t out16 = (uint16_t)((px ^ (0u - carry_bit)) & 0xFFFFu);
         memcpy(dst_bits + (i >> 3), &out16, 2);
@@ -213,13 +221,118 @@ static AURA_TGT_AVX2 int64_t pack_bitmap_count_avx2(const uint8_t *restrict src,
 }
 #endif
 
-/* Direct VPCLMULQDQ prefix-XOR into LSB-first 1-bit Arrow boolean bitmap (flips[0] holds seed & 1) */
+#if defined(AURA_ARM64) && !defined(AURA_VARIANT)
+/* 16 flips at a time into 2 bitmap bytes on ARM64 NEON */
+static int64_t prefix_xor_bitmap_neon(const int64_t *restrict flips, uint8_t *restrict dst_bits,
+                                      int64_t n, uint32_t *carry_io) {
+    static const int8_t sh_arr[16] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+    const uint8x16_t z = vdupq_n_u8(0), one = vdupq_n_u8(1);
+    const int8x16_t sh = vld1q_s8(sh_arr);
+    uint8x16_t carry = vdupq_n_u8((uint8_t)(*carry_io & 1u));
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const uint64_t *f = (const uint64_t *)(flips + i);
+        uint32x4_t w0 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 0)), vld1q_u64(f + 2));
+        uint32x4_t w1 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 4)), vld1q_u64(f + 6));
+        uint32x4_t w2 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 8)), vld1q_u64(f + 10));
+        uint32x4_t w3 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 12)), vld1q_u64(f + 14));
+        uint16x8_t h0 = vmovn_high_u32(vmovn_u32(w0), w1), h1 = vmovn_high_u32(vmovn_u32(w2), w3);
+        uint8x16_t v = vandq_u8(vmovn_high_u16(vmovn_u16(h0), h1), one);
+        v = veorq_u8(v, vextq_u8(z, v, 15));
+        v = veorq_u8(v, vextq_u8(z, v, 14));
+        v = veorq_u8(v, vextq_u8(z, v, 12));
+        v = veorq_u8(v, vextq_u8(z, v, 8));
+        v = veorq_u8(v, carry);
+        carry = vdupq_laneq_u8(v, 15);
+        uint8x16_t b = vshlq_u8(v, sh);
+        dst_bits[(i >> 3) + 0] = vaddv_u8(vget_low_u8(b));
+        dst_bits[(i >> 3) + 1] = vaddv_u8(vget_high_u8(b));
+    }
+    *carry_io = vgetq_lane_u8(carry, 0);
+    return i;
+}
+
+/* 64 flags at a time into 8 bitmap bytes on ARM64 NEON via vpaddq tree (invert: bit = flag == 0) */
+static int64_t pack_bitmap_neon(const uint8_t *restrict src, int64_t n, uint8_t *restrict dst_bits, int invert) {
+    static const uint8_t w_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t w = vld1q_u8(w_arr);
+    int64_t i = 0;
+    if (invert) {
+        for (; i + 64 <= n; i += 64) {
+            uint8x16_t b0 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 0)), w);
+            uint8x16_t b1 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 16)), w);
+            uint8x16_t b2 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 32)), w);
+            uint8x16_t b3 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 48)), w);
+            uint8x16_t q0 = vpaddq_u8(vpaddq_u8(b0, b1), vpaddq_u8(b2, b3));
+            uint64_t bits = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(q0, q0)), 0);
+            memcpy(dst_bits + (i >> 3), &bits, 8);
+        }
+        for (; i + 16 <= n; i += 16) {
+            uint8x16_t b = vandq_u8(vceqzq_u8(vld1q_u8(src + i)), w);
+            dst_bits[(i >> 3) + 0] = vaddv_u8(vget_low_u8(b));
+            dst_bits[(i >> 3) + 1] = vaddv_u8(vget_high_u8(b));
+        }
+    } else {
+        for (; i + 64 <= n; i += 64) {
+            uint8x16_t v0 = vld1q_u8(src + i + 0),  v1 = vld1q_u8(src + i + 16);
+            uint8x16_t v2 = vld1q_u8(src + i + 32), v3 = vld1q_u8(src + i + 48);
+            uint8x16_t b0 = vandq_u8(vtstq_u8(v0, v0), w);
+            uint8x16_t b1 = vandq_u8(vtstq_u8(v1, v1), w);
+            uint8x16_t b2 = vandq_u8(vtstq_u8(v2, v2), w);
+            uint8x16_t b3 = vandq_u8(vtstq_u8(v3, v3), w);
+            uint8x16_t q0 = vpaddq_u8(vpaddq_u8(b0, b1), vpaddq_u8(b2, b3));
+            uint64_t bits = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(q0, q0)), 0);
+            memcpy(dst_bits + (i >> 3), &bits, 8);
+        }
+        for (; i + 16 <= n; i += 16) {
+            uint8x16_t v0 = vld1q_u8(src + i);
+            uint8x16_t b = vandq_u8(vtstq_u8(v0, v0), w);
+            dst_bits[(i >> 3) + 0] = vaddv_u8(vget_low_u8(b));
+            dst_bits[(i >> 3) + 1] = vaddv_u8(vget_high_u8(b));
+        }
+    }
+    return i;
+}
+
+/* 64 null bytes at a time into Arrow validity bitmap (bit = byte == 0), accumulating non-zero (null) count */
+static int64_t pack_bitmap_count_neon(const uint8_t *restrict src, int64_t n,
+                                      uint8_t *restrict dst_bits, int64_t *out_nulls) {
+    static const uint8_t w_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t w = vld1q_u8(w_arr);
+    int64_t i = 0, cnt = 0;
+    for (; i + 64 <= n; i += 64) {
+        uint8x16_t b0 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 0)), w);
+        uint8x16_t b1 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 16)), w);
+        uint8x16_t b2 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 32)), w);
+        uint8x16_t b3 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 48)), w);
+        uint8x16_t q0 = vpaddq_u8(vpaddq_u8(b0, b1), vpaddq_u8(b2, b3));
+        uint64_t bits = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(q0, q0)), 0);
+        memcpy(dst_bits + (i >> 3), &bits, 8);
+        cnt += __builtin_popcountll(~bits);
+    }
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t b = vandq_u8(vceqzq_u8(vld1q_u8(src + i)), w);
+        uint8_t b0 = vaddv_u8(vget_low_u8(b));
+        uint8_t b1 = vaddv_u8(vget_high_u8(b));
+        dst_bits[(i >> 3) + 0] = b0;
+        dst_bits[(i >> 3) + 1] = b1;
+        uint32_t bits16 = (uint32_t)b0 | ((uint32_t)b1 << 8);
+        cnt += __builtin_popcount((~bits16) & 0xFFFFu);
+    }
+    *out_nulls = cnt;
+    return i;
+}
+#endif
+
+/* Direct VPCLMULQDQ / NEON prefix-XOR into LSB-first 1-bit Arrow boolean bitmap (flips[0] holds seed & 1) */
 static void simd_prefix_xor_bitmap(const int64_t *restrict flips, uint8_t *restrict dst_bits, int64_t n) {
     if (n <= 0) return;
     uint32_t carry_bit = 0;
     int64_t i = 0;
 #if defined(AURA_X86)
     if (isa() >= ISA_AVX2) i = prefix_xor_bitmap_avx2(flips, dst_bits, n, &carry_bit);
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) i = prefix_xor_bitmap_neon(flips, dst_bits, n, &carry_bit);
 #endif
     uint8_t cur = (uint8_t)carry_bit;
     for (; i + 8 <= n; i += 8) {
@@ -257,6 +370,8 @@ static void pack_u8_to_bitmap(const uint8_t *restrict src, int64_t n, uint8_t *r
     int64_t i = 0;
 #if defined(AURA_X86)
     if (isa() >= ISA_AVX2) i = pack_bitmap_avx2(src, n, dst_bits, invert);
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) i = pack_bitmap_neon(src, n, dst_bits, invert);
 #endif
     for (; i + 8 <= n; i += 8) {
         uint8_t b = 0;
@@ -284,6 +399,8 @@ static int64_t pack_u8_to_bitmap_count(const uint8_t *restrict src, int64_t n, u
     int64_t i = 0, cnt = 0;
 #if defined(AURA_X86)
     if (isa() >= ISA_AVX2) i = pack_bitmap_count_avx2(src, n, dst_bits, &cnt);
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) i = pack_bitmap_count_neon(src, n, dst_bits, &cnt);
 #endif
     for (; i + 8 <= n; i += 8) {
         uint8_t b = 0;
@@ -363,16 +480,16 @@ static void emit_i64_strip(const int64_t *restrict src, int64_t n, int64_t *rest
 #if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 static AURA_TGT_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t n, uint8_t scale,
                                                double *restrict dst, int use_nt, int do_fence) {
-    double p10 = P10D[scale <= 18 ? scale : 0];
+    double p10 = P10D[scale <= 22 ? scale : 0];
     double inv = INV_P10D[scale <= 18 ? scale : 0];
     int64_t i = 0;
-    if (use_nt && n >= 16 && (((uintptr_t)dst & 7u) == 0)) {
+    if (use_nt && scale <= 18 && n >= 16 && (((uintptr_t)dst & 7u) == 0)) {
         while (i < n && (((uintptr_t)(dst + i) & 63u) != 0)) {
             dst[i] = (scale == 0) ? (double)src[i] : ((double)src[i] / p10);
             i++;
         }
     }
-    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 63u) == 0);
+    int aligned_nt = use_nt && scale <= 18 && (((uintptr_t)(dst + i) & 63u) == 0);
     if (scale == 0) {
         for (; i + 8 <= n; i += 8) {
             __m512d vd = _mm512_cvtepi64_pd(_mm512_loadu_si512((const void *)(src + i)));
@@ -401,7 +518,7 @@ static AURA_TGT_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t
         }
         for (; i < n; i++) dst[i] = (double)src[i] / p10;
     } else {
-        for (; i < n; i++) dst[i] = (double)src[i] / P10D[scale <= 22 ? scale : 0];
+        for (; i < n; i++) dst[i] = (double)src[i] / p10;
     }
     if (aligned_nt && do_fence) nt_fence();
 }
@@ -411,20 +528,20 @@ static AURA_TGT_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t
    below (see INV_P10D) gives exactly the quotient of the division for |t| <= 2^51; larger ticks divide. */
 static AURA_TGT_AVX2 void emit_f64_fma(const int64_t *restrict src, int64_t n, uint8_t scale,
                                          double *restrict dst, int use_nt, int do_fence) {
-    double p10 = P10D[scale <= 18 ? scale : 0];
+    double p10 = P10D[scale <= 22 ? scale : 0];
     double inv = INV_P10D[scale <= 18 ? scale : 0];
     const __m256i magic_i = _mm256_set1_epi64x(0x4338000000000000LL);
     const __m256d magic_d = _mm256_set1_pd(6755399441055744.0);
     const __m256i lim     = _mm256_set1_epi64x(1LL << 51);
     const __m256i nlim    = _mm256_set1_epi64x(-(1LL << 51));
     int64_t i = 0;
-    if (use_nt && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
+    if (use_nt && scale <= 18 && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
         while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) {
             dst[i] = (scale == 0) ? (double)src[i] : ((double)src[i] / p10);
             i++;
         }
     }
-    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 31u) == 0);
+    int aligned_nt = use_nt && scale <= 18 && (((uintptr_t)(dst + i) & 31u) == 0);
     if (scale == 0) {
         for (; i + 4 <= n; i += 4) {
             __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
@@ -457,9 +574,36 @@ static AURA_TGT_AVX2 void emit_f64_fma(const int64_t *restrict src, int64_t n, u
         }
         for (; i < n; i++) dst[i] = (double)src[i] / p10;
     } else {
-        for (; i < n; i++) dst[i] = (double)src[i] / P10D[scale <= 22 ? scale : 0];
+        for (; i < n; i++) dst[i] = (double)src[i] / p10;
     }
     if (aligned_nt && do_fence) nt_fence();
+}
+#endif
+
+#if defined(AURA_ARM64) && !defined(AURA_VARIANT)
+/* Bit-exact ARM64 NEON ticks / 10^scale -> double via hardware vector scvtf + fdiv.2d:
+   exact IEEE-754 rounding for ALL int64_t values and 1 <= scale <= 22, zero branches, 4x unrolled. */
+static void emit_f64_neon(const int64_t *restrict src, int64_t n, uint8_t scale, double *restrict dst) {
+    int64_t i = 0;
+    if (scale == 0) {
+        for (; i + 8 <= n; i += 8) {
+            vst1q_f64(dst + i + 0, vcvtq_f64_s64(vld1q_s64(src + i + 0)));
+            vst1q_f64(dst + i + 2, vcvtq_f64_s64(vld1q_s64(src + i + 2)));
+            vst1q_f64(dst + i + 4, vcvtq_f64_s64(vld1q_s64(src + i + 4)));
+            vst1q_f64(dst + i + 6, vcvtq_f64_s64(vld1q_s64(src + i + 6)));
+        }
+        for (; i < n; i++) dst[i] = (double)src[i];
+        return;
+    }
+    const double p10 = P10D[scale <= 22 ? scale : 0];
+    const float64x2_t vp10 = vdupq_n_f64(p10);
+    for (; i + 8 <= n; i += 8) {
+        vst1q_f64(dst + i + 0, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 0)), vp10));
+        vst1q_f64(dst + i + 2, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 2)), vp10));
+        vst1q_f64(dst + i + 4, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 4)), vp10));
+        vst1q_f64(dst + i + 6, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 6)), vp10));
+    }
+    for (; i < n; i++) dst[i] = (double)src[i] / p10;
 }
 #endif
 
@@ -474,6 +618,8 @@ static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale
     int v = isa();
     if (v == ISA_AVX512) { emit_f64_avx512(src, n, scale, dst, use_nt, do_fence); return; }
     if (v == ISA_AVX2) { emit_f64_fma(src, n, scale, dst, use_nt, do_fence); return; }
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) { emit_f64_neon(src, n, scale, dst); return; }
 #endif
     (void)use_nt; (void)do_fence;
     if (scale == 0) {
@@ -484,23 +630,461 @@ static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale
     }
 }
 
-/* Write int64 or scaled float64 column to caller output buffer (with AVX-512/FMA & optional NT stream) */
+/* Write int64 or scaled float64 column to caller output buffer (with AVX-512/FMA/NEON & optional NT stream) */
 static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restrict nulls, int64_t n,
                              uint8_t scale, uint8_t out_flags, void *dst_base, uint8_t *dst_nulls_base,
-                             int64_t dst_offset, int use_nt) {
+                             int64_t dst_offset, int use_nt, int do_fence) {
     AuraColOut tmp_o = {dst_base, dst_nulls_base, out_flags, NULL};
     emit_nulls_col(nulls, n, &tmp_o, dst_offset);
     if (!dst_base || n <= 0) return;
 
     int want_f64 = (out_flags & OUT_F64_BITS) != 0;
     if (!want_f64) {
-        emit_i64_strip(src, n, (int64_t *)dst_base + dst_offset, use_nt, 1);
+        emit_i64_strip(src, n, (int64_t *)dst_base + dst_offset, use_nt, do_fence);
         return;
     }
 
     double *dst = (double *)dst_base + dst_offset;
-    emit_f64_strip(src, n, scale, dst, use_nt && !nulls, 1);
+    emit_f64_strip(src, n, scale, dst, use_nt && !nulls, do_fence);
     if (nulls) {
         for (int64_t k = 0; k < n; k++) if (nulls[k]) dst[k] = NAN;
     }
+}
+
+#ifndef AURA_VARIANT
+/* float32 bit pattern from double, keeping NaN payloads bit-exact (matches read_surface.c f64_to_f32_bits). */
+static inline uint32_t simd_f64_to_f32_bits(double d) {
+    uint64_t u;
+    memcpy(&u, &d, 8);
+    if ((u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL && (u & 0x000FFFFFFFFFFFFFULL))
+        return (uint32_t)((u >> 32) & 0x80000000u) | 0x7F800000u | (uint32_t)((u >> 29) & 0x7FFFFFu);
+    float f = (float)d;
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    return b;
+}
+#endif
+
+#if defined(AURA_X86) && !defined(AURA_VARIANT)
+static AURA_TGT_AVX512 void emit_f32_avx512(const int64_t *restrict src, int64_t n, uint8_t scale,
+                                            uint32_t *restrict dst, int use_nt, int do_fence) {
+    double p10 = P10D[scale <= 22 ? scale : 0];
+    double inv = INV_P10D[scale <= 18 ? scale : 0];
+    int64_t i = 0;
+    if (use_nt && scale <= 18 && n >= 16 && (((uintptr_t)dst & 3u) == 0)) {
+        while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) {
+            float f = (float)((scale == 0) ? (double)src[i] : ((double)src[i] / p10));
+            memcpy(dst + i, &f, 4);
+            i++;
+        }
+    }
+    int aligned_nt = use_nt && scale <= 18 && (((uintptr_t)(dst + i) & 31u) == 0);
+    if (scale == 0) {
+        for (; i + 8 <= n; i += 8) {
+            __m512d vd = _mm512_cvtepi64_pd(_mm512_loadu_si512((const void *)(src + i)));
+            __m256 vf  = _mm512_cvtpd_ps(vd);
+            if (aligned_nt) _mm256_stream_ps((float *)(dst + i), vf);
+            else _mm256_storeu_ps((float *)(dst + i), vf);
+        }
+        for (; i < n; i++) { float f = (float)(double)src[i]; memcpy(dst + i, &f, 4); }
+    } else if (scale <= 18) {
+        const __m512d vp10 = _mm512_set1_pd(p10);
+        const __m512d vinv = _mm512_set1_pd(inv);
+        const __m512i lim  = _mm512_set1_epi64(1LL << 52);
+        const __m512i nlim = _mm512_set1_epi64(-(1LL << 52));
+        for (; i + 8 <= n; i += 8) {
+            __m512i vx = _mm512_loadu_si512((const void *)(src + i));
+            __mmask8 bad = _mm512_cmpgt_epi64_mask(vx, lim) | _mm512_cmplt_epi64_mask(vx, nlim);
+            if (__builtin_expect(bad == 0, 1)) {
+                __m512d vd  = _mm512_cvtepi64_pd(vx);
+                __m512d q0  = _mm512_mul_pd(vd, vinv);
+                __m512d rem = _mm512_fnmadd_pd(q0, vp10, vd);
+                __m512d q   = _mm512_fmadd_pd(rem, vinv, q0);
+                __m256 vf   = _mm512_cvtpd_ps(q);
+                if (aligned_nt) _mm256_stream_ps((float *)(dst + i), vf);
+                else _mm256_storeu_ps((float *)(dst + i), vf);
+            } else {
+                for (int j = 0; j < 8; j++) {
+                    float f = (float)((double)src[i + j] / p10);
+                    memcpy(dst + i + j, &f, 4);
+                }
+            }
+        }
+        for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
+    } else {
+        for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
+    }
+    if (aligned_nt && do_fence) nt_fence();
+}
+
+static AURA_TGT_AVX2 void emit_f32_fma(const int64_t *restrict src, int64_t n, uint8_t scale,
+                                       uint32_t *restrict dst, int use_nt, int do_fence) {
+    double p10 = P10D[scale <= 22 ? scale : 0];
+    double inv = INV_P10D[scale <= 18 ? scale : 0];
+    const __m256i magic_i = _mm256_set1_epi64x(0x4338000000000000LL);
+    const __m256d magic_d = _mm256_set1_pd(6755399441055744.0);
+    const __m256i lim     = _mm256_set1_epi64x(1LL << 51);
+    const __m256i nlim    = _mm256_set1_epi64x(-(1LL << 51));
+    int64_t i = 0;
+    if (use_nt && scale <= 18 && n >= 16 && (((uintptr_t)dst & 3u) == 0)) {
+        while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) {
+            float f = (float)((scale == 0) ? (double)src[i] : ((double)src[i] / p10));
+            memcpy(dst + i, &f, 4);
+            i++;
+        }
+    }
+    int aligned_nt = use_nt && scale <= 18 && (((uintptr_t)(dst + i) & 31u) == 0);
+    if (scale == 0) {
+        for (; i + 8 <= n; i += 8) {
+            __m256i vx0 = _mm256_loadu_si256((const __m256i *)(src + i + 0));
+            __m256i vx1 = _mm256_loadu_si256((const __m256i *)(src + i + 4));
+            __m256i b0 = _mm256_or_si256(_mm256_cmpgt_epi64(vx0, lim), _mm256_cmpgt_epi64(nlim, vx0));
+            __m256i b1 = _mm256_or_si256(_mm256_cmpgt_epi64(vx1, lim), _mm256_cmpgt_epi64(nlim, vx1));
+            __m256i bad = _mm256_or_si256(b0, b1);
+            if (__builtin_expect(_mm256_testz_si256(bad, bad), 1)) {
+                __m256d vd0 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx0, magic_i)), magic_d);
+                __m256d vd1 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx1, magic_i)), magic_d);
+                __m128 f0 = _mm256_cvtpd_ps(vd0), f1 = _mm256_cvtpd_ps(vd1);
+                __m256 vf = _mm256_insertf128_ps(_mm256_castps128_ps256(f0), f1, 1);
+                if (aligned_nt) _mm256_stream_ps((float *)(dst + i), vf);
+                else _mm256_storeu_ps((float *)(dst + i), vf);
+            } else {
+                for (int j = 0; j < 8; j++) { float f = (float)(double)src[i + j]; memcpy(dst + i + j, &f, 4); }
+            }
+        }
+        for (; i < n; i++) { float f = (float)(double)src[i]; memcpy(dst + i, &f, 4); }
+    } else if (scale <= 18) {
+        const __m256d vp10 = _mm256_set1_pd(p10);
+        const __m256d vinv = _mm256_set1_pd(inv);
+        for (; i + 8 <= n; i += 8) {
+            __m256i vx0 = _mm256_loadu_si256((const __m256i *)(src + i + 0));
+            __m256i vx1 = _mm256_loadu_si256((const __m256i *)(src + i + 4));
+            __m256i b0 = _mm256_or_si256(_mm256_cmpgt_epi64(vx0, lim), _mm256_cmpgt_epi64(nlim, vx0));
+            __m256i b1 = _mm256_or_si256(_mm256_cmpgt_epi64(vx1, lim), _mm256_cmpgt_epi64(nlim, vx1));
+            __m256i bad = _mm256_or_si256(b0, b1);
+            if (__builtin_expect(_mm256_testz_si256(bad, bad), 1)) {
+                __m256d vd0 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx0, magic_i)), magic_d);
+                __m256d vd1 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx1, magic_i)), magic_d);
+                __m256d q00 = _mm256_mul_pd(vd0, vinv), q01 = _mm256_mul_pd(vd1, vinv);
+                __m256d r0  = _mm256_fnmadd_pd(q00, vp10, vd0), r1 = _mm256_fnmadd_pd(q01, vp10, vd1);
+                __m128 f0   = _mm256_cvtpd_ps(_mm256_fmadd_pd(r0, vinv, q00));
+                __m128 f1   = _mm256_cvtpd_ps(_mm256_fmadd_pd(r1, vinv, q01));
+                __m256 vf   = _mm256_insertf128_ps(_mm256_castps128_ps256(f0), f1, 1);
+                if (aligned_nt) _mm256_stream_ps((float *)(dst + i), vf);
+                else _mm256_storeu_ps((float *)(dst + i), vf);
+            } else {
+                for (int j = 0; j < 8; j++) {
+                    float f = (float)((double)src[i + j] / p10);
+                    memcpy(dst + i + j, &f, 4);
+                }
+            }
+        }
+        for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
+    } else {
+        for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
+    }
+    if (aligned_nt && do_fence) nt_fence();
+}
+
+/* Fused range check + SIMD narrow packing (width 1, 2, or 4 bytes) on AVX-512. */
+static AURA_TGT_AVX512 int emit_narrow_int_avx512(const int64_t *restrict src, int64_t n, void *restrict dst,
+                                                  int width, int64_t lo, int bits, int use_nt, int do_fence) {
+    const uint64_t ulo = (uint64_t)lo;
+    uint64_t sacc = 0;
+    int64_t i = 0;
+    uint8_t *db = (uint8_t *)dst;
+    if (use_nt && n >= 64 && (((uintptr_t)db & (size_t)(width - 1)) == 0)) {
+        while (i < n && (((uintptr_t)(db + (size_t)i * (size_t)width) & 31u) != 0)) {
+            uint64_t v = (uint64_t)src[i];
+            sacc |= v - ulo;
+            if (width == 1) db[i] = (uint8_t)v;
+            else if (width == 2) ((uint16_t *)dst)[i] = (uint16_t)v;
+            else ((uint32_t *)dst)[i] = (uint32_t)v;
+            i++;
+        }
+    }
+    const int aligned_nt = use_nt && (((uintptr_t)(db + (size_t)i * (size_t)width) & 31u) == 0);
+    const __m512i vlo = _mm512_set1_epi64(lo);
+    __m512i vacc = _mm512_setzero_si512();
+    if (width == 4) {
+        uint32_t *d32 = (uint32_t *)dst;
+        for (; i + 8 <= n; i += 8) {
+            __m512i v = _mm512_loadu_si512((const void *)(src + i));
+            if (bits) vacc = _mm512_or_si512(vacc, _mm512_sub_epi64(v, vlo));
+            __m256i p = _mm512_cvtepi64_epi32(v);
+            if (aligned_nt) _mm256_stream_si256((__m256i *)(d32 + i), p);
+            else _mm256_storeu_si256((__m256i *)(d32 + i), p);
+        }
+        for (; i < n; i++) { uint64_t v = (uint64_t)src[i]; sacc |= v - ulo; d32[i] = (uint32_t)v; }
+    } else if (width == 2) {
+        uint16_t *d16 = (uint16_t *)dst;
+        for (; i + 16 <= n; i += 16) {
+            __m512i v0 = _mm512_loadu_si512((const void *)(src + i + 0));
+            __m512i v1 = _mm512_loadu_si512((const void *)(src + i + 8));
+            vacc = _mm512_or_si512(vacc, _mm512_or_si512(_mm512_sub_epi64(v0, vlo), _mm512_sub_epi64(v1, vlo)));
+            __m128i p0 = _mm512_cvtepi64_epi16(v0), p1 = _mm512_cvtepi64_epi16(v1);
+            __m256i p  = _mm256_inserti128_si256(_mm256_castsi128_si256(p0), p1, 1);
+            if (aligned_nt) _mm256_stream_si256((__m256i *)(d16 + i), p);
+            else _mm256_storeu_si256((__m256i *)(d16 + i), p);
+        }
+        for (; i < n; i++) { uint64_t v = (uint64_t)src[i]; sacc |= v - ulo; d16[i] = (uint16_t)v; }
+    } else {
+        for (; i + 32 <= n; i += 32) {
+            __m512i v0 = _mm512_loadu_si512((const void *)(src + i + 0));
+            __m512i v1 = _mm512_loadu_si512((const void *)(src + i + 8));
+            __m512i v2 = _mm512_loadu_si512((const void *)(src + i + 16));
+            __m512i v3 = _mm512_loadu_si512((const void *)(src + i + 24));
+            __m512i d0 = _mm512_or_si512(_mm512_sub_epi64(v0, vlo), _mm512_sub_epi64(v1, vlo));
+            __m512i d1 = _mm512_or_si512(_mm512_sub_epi64(v2, vlo), _mm512_sub_epi64(v3, vlo));
+            vacc = _mm512_or_si512(vacc, _mm512_or_si512(d0, d1));
+            __m128i lo16 = _mm_unpacklo_epi64(_mm512_cvtepi64_epi8(v0), _mm512_cvtepi64_epi8(v1));
+            __m128i hi16 = _mm_unpacklo_epi64(_mm512_cvtepi64_epi8(v2), _mm512_cvtepi64_epi8(v3));
+            __m256i p    = _mm256_inserti128_si256(_mm256_castsi128_si256(lo16), hi16, 1);
+            if (aligned_nt) _mm256_stream_si256((__m256i *)(db + i), p);
+            else _mm256_storeu_si256((__m256i *)(db + i), p);
+        }
+        for (; i < n; i++) { uint64_t v = (uint64_t)src[i]; sacc |= v - ulo; db[i] = (uint8_t)v; }
+    }
+    if (aligned_nt && do_fence) nt_fence();
+    if (bits) {
+        __m256i a256 = _mm256_or_si256(_mm512_castsi512_si256(vacc), _mm512_extracti64x4_epi64(vacc, 1));
+        __m128i a128 = _mm_or_si128(_mm256_castsi256_si128(a256), _mm256_extracti128_si256(a256, 1));
+        sacc |= (uint64_t)_mm_cvtsi128_si64(a128) | (uint64_t)_mm_extract_epi64(a128, 1);
+        if (sacc >> bits) return -1;
+    }
+    return 0;
+}
+
+/* Fused range check + SIMD narrow packing (width 1, 2, or 4 bytes) on AVX2. */
+static AURA_TGT_AVX2 int emit_narrow_int_avx2(const int64_t *restrict src, int64_t n, void *restrict dst,
+                                              int width, int64_t lo, int bits, int use_nt, int do_fence) {
+    const uint64_t ulo = (uint64_t)lo;
+    uint64_t sacc = 0;
+    int64_t i = 0;
+    uint8_t *db = (uint8_t *)dst;
+    if (use_nt && n >= 64 && (((uintptr_t)db & (size_t)(width - 1)) == 0)) {
+        while (i < n && (((uintptr_t)(db + (size_t)i * (size_t)width) & 31u) != 0)) {
+            uint64_t v = (uint64_t)src[i];
+            sacc |= v - ulo;
+            if (width == 1) db[i] = (uint8_t)v;
+            else if (width == 2) ((uint16_t *)dst)[i] = (uint16_t)v;
+            else ((uint32_t *)dst)[i] = (uint32_t)v;
+            i++;
+        }
+    }
+    const int aligned_nt = use_nt && (((uintptr_t)(db + (size_t)i * (size_t)width) & 31u) == 0);
+    const __m256i vlo = _mm256_set1_epi64x(lo);
+    __m256i vacc = _mm256_setzero_si256();
+    if (width == 4) {
+        uint32_t *d32 = (uint32_t *)dst;
+        for (; i + 8 <= n; i += 8) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + i + 0));
+            __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + i + 4));
+            if (bits) vacc = _mm256_or_si256(vacc, _mm256_or_si256(_mm256_sub_epi64(v0, vlo), _mm256_sub_epi64(v1, vlo)));
+            __m256i p = _mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), 0x88)), 0xD8);
+            if (aligned_nt) _mm256_stream_si256((__m256i *)(d32 + i), p);
+            else _mm256_storeu_si256((__m256i *)(d32 + i), p);
+        }
+        for (; i < n; i++) { uint64_t v = (uint64_t)src[i]; sacc |= v - ulo; d32[i] = (uint32_t)v; }
+    } else if (width == 2) {
+        uint16_t *d16 = (uint16_t *)dst;
+        const __m256i m16 = _mm256_set1_epi32(0xFFFF);
+        for (; i + 16 <= n; i += 16) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + i + 0));
+            __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + i + 4));
+            __m256i v2 = _mm256_loadu_si256((const __m256i *)(src + i + 8));
+            __m256i v3 = _mm256_loadu_si256((const __m256i *)(src + i + 12));
+            __m256i d0 = _mm256_or_si256(_mm256_sub_epi64(v0, vlo), _mm256_sub_epi64(v1, vlo));
+            __m256i d1 = _mm256_or_si256(_mm256_sub_epi64(v2, vlo), _mm256_sub_epi64(v3, vlo));
+            vacc = _mm256_or_si256(vacc, _mm256_or_si256(d0, d1));
+            __m256i w0 = _mm256_and_si256(_mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), 0x88)), 0xD8), m16);
+            __m256i w1 = _mm256_and_si256(_mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v2), _mm256_castsi256_ps(v3), 0x88)), 0xD8), m16);
+            __m256i p = _mm256_permute4x64_epi64(_mm256_packus_epi32(w0, w1), 0xD8);
+            if (aligned_nt) _mm256_stream_si256((__m256i *)(d16 + i), p);
+            else _mm256_storeu_si256((__m256i *)(d16 + i), p);
+        }
+        for (; i < n; i++) { uint64_t v = (uint64_t)src[i]; sacc |= v - ulo; d16[i] = (uint16_t)v; }
+    } else {
+        const __m256i m16 = _mm256_set1_epi32(0xFF);
+        for (; i + 16 <= n; i += 16) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + i + 0));
+            __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + i + 4));
+            __m256i v2 = _mm256_loadu_si256((const __m256i *)(src + i + 8));
+            __m256i v3 = _mm256_loadu_si256((const __m256i *)(src + i + 12));
+            __m256i d0 = _mm256_or_si256(_mm256_sub_epi64(v0, vlo), _mm256_sub_epi64(v1, vlo));
+            __m256i d1 = _mm256_or_si256(_mm256_sub_epi64(v2, vlo), _mm256_sub_epi64(v3, vlo));
+            vacc = _mm256_or_si256(vacc, _mm256_or_si256(d0, d1));
+            __m256i w0 = _mm256_and_si256(_mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), 0x88)), 0xD8), m16);
+            __m256i w1 = _mm256_and_si256(_mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v2), _mm256_castsi256_ps(v3), 0x88)), 0xD8), m16);
+            __m256i u16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(w0, w1), 0xD8);
+            __m128i b16 = _mm_packus_epi16(_mm256_castsi256_si128(u16), _mm256_extracti128_si256(u16, 1));
+            _mm_storeu_si128((__m128i *)(db + i), b16);
+        }
+        for (; i < n; i++) { uint64_t v = (uint64_t)src[i]; sacc |= v - ulo; db[i] = (uint8_t)v; }
+    }
+    if (aligned_nt && do_fence) nt_fence();
+    if (bits) {
+        __m128i a128 = _mm_or_si128(_mm256_castsi256_si128(vacc), _mm256_extracti128_si256(vacc, 1));
+        sacc |= (uint64_t)_mm_cvtsi128_si64(a128) | (uint64_t)_mm_extract_epi64(a128, 1);
+        if (sacc >> bits) return -1;
+    }
+    return 0;
+}
+#endif
+
+#if defined(AURA_ARM64) && !defined(AURA_VARIANT)
+/* Bit-exact ARM64 NEON ticks / 10^scale -> double -> float32 via hardware vector fdiv.2d + fcvtn/fcvtn2:
+   exact (float)((double)t / P10D[scale]) for ALL int64_t values and 1 <= scale <= 22, zero branches. */
+static void emit_f32_neon(const int64_t *restrict src, int64_t n, uint8_t scale, uint32_t *restrict dst) {
+    int64_t i = 0;
+    if (scale == 0) {
+        for (; i + 8 <= n; i += 8) {
+            float64x2_t d0 = vcvtq_f64_s64(vld1q_s64(src + i + 0));
+            float64x2_t d1 = vcvtq_f64_s64(vld1q_s64(src + i + 2));
+            float64x2_t d2 = vcvtq_f64_s64(vld1q_s64(src + i + 4));
+            float64x2_t d3 = vcvtq_f64_s64(vld1q_s64(src + i + 6));
+            vst1q_u32(dst + i + 0, vreinterpretq_u32_f32(vcvt_high_f32_f64(vcvt_f32_f64(d0), d1)));
+            vst1q_u32(dst + i + 4, vreinterpretq_u32_f32(vcvt_high_f32_f64(vcvt_f32_f64(d2), d3)));
+        }
+        for (; i < n; i++) { float f = (float)(double)src[i]; memcpy(dst + i, &f, 4); }
+        return;
+    }
+    const double p10 = P10D[scale <= 22 ? scale : 0];
+    const float64x2_t vp10 = vdupq_n_f64(p10);
+    for (; i + 8 <= n; i += 8) {
+        float64x2_t d0 = vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 0)), vp10);
+        float64x2_t d1 = vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 2)), vp10);
+        float64x2_t d2 = vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 4)), vp10);
+        float64x2_t d3 = vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 6)), vp10);
+        vst1q_u32(dst + i + 0, vreinterpretq_u32_f32(vcvt_high_f32_f64(vcvt_f32_f64(d0), d1)));
+        vst1q_u32(dst + i + 4, vreinterpretq_u32_f32(vcvt_high_f32_f64(vcvt_f32_f64(d2), d3)));
+    }
+    for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
+}
+
+/* Fused range check + SIMD narrow packing (width 1, 2, or 4 bytes) on ARM64 NEON. */
+static int emit_narrow_int_neon(const int64_t *restrict src, int64_t n, void *restrict dst,
+                                int width, int64_t lo, int bits) {
+    const uint64_t *u = (const uint64_t *)src;
+    const uint64_t ulo = (uint64_t)lo;
+    const uint64x2_t vlo = vdupq_n_u64(ulo);
+    uint64x2_t acc0 = vdupq_n_u64(0), acc1 = vdupq_n_u64(0);
+    uint64_t sacc = 0;
+    int64_t i = 0;
+    if (width == 4) {
+        uint32_t *d32 = (uint32_t *)dst;
+        if (bits) {
+            for (; i + 8 <= n; i += 8) {
+                uint64x2_t v0 = vld1q_u64(u + i + 0), v1 = vld1q_u64(u + i + 2);
+                uint64x2_t v2 = vld1q_u64(u + i + 4), v3 = vld1q_u64(u + i + 6);
+                acc0 = vorrq_u64(acc0, vorrq_u64(vsubq_u64(v0, vlo), vsubq_u64(v1, vlo)));
+                acc1 = vorrq_u64(acc1, vorrq_u64(vsubq_u64(v2, vlo), vsubq_u64(v3, vlo)));
+                vst1q_u32(d32 + i + 0, vmovn_high_u64(vmovn_u64(v0), v1));
+                vst1q_u32(d32 + i + 4, vmovn_high_u64(vmovn_u64(v2), v3));
+            }
+        } else {
+            for (; i + 8 <= n; i += 8) {
+                uint64x2_t v0 = vld1q_u64(u + i + 0), v1 = vld1q_u64(u + i + 2);
+                uint64x2_t v2 = vld1q_u64(u + i + 4), v3 = vld1q_u64(u + i + 6);
+                vst1q_u32(d32 + i + 0, vmovn_high_u64(vmovn_u64(v0), v1));
+                vst1q_u32(d32 + i + 4, vmovn_high_u64(vmovn_u64(v2), v3));
+            }
+        }
+        for (; i < n; i++) { uint64_t v = u[i]; sacc |= v - ulo; d32[i] = (uint32_t)v; }
+    } else if (width == 2) {
+        uint16_t *d16 = (uint16_t *)dst;
+        for (; i + 8 <= n; i += 8) {
+            uint64x2_t v0 = vld1q_u64(u + i + 0), v1 = vld1q_u64(u + i + 2);
+            uint64x2_t v2 = vld1q_u64(u + i + 4), v3 = vld1q_u64(u + i + 6);
+            acc0 = vorrq_u64(acc0, vorrq_u64(vsubq_u64(v0, vlo), vsubq_u64(v1, vlo)));
+            acc1 = vorrq_u64(acc1, vorrq_u64(vsubq_u64(v2, vlo), vsubq_u64(v3, vlo)));
+            uint32x4_t w0 = vmovn_high_u64(vmovn_u64(v0), v1);
+            uint32x4_t w1 = vmovn_high_u64(vmovn_u64(v2), v3);
+            vst1q_u16(d16 + i, vmovn_high_u32(vmovn_u32(w0), w1));
+        }
+        for (; i < n; i++) { uint64_t v = u[i]; sacc |= v - ulo; d16[i] = (uint16_t)v; }
+    } else {
+        uint8_t *d8 = (uint8_t *)dst;
+        for (; i + 16 <= n; i += 16) {
+            uint64x2_t v0 = vld1q_u64(u + i + 0),  v1 = vld1q_u64(u + i + 2);
+            uint64x2_t v2 = vld1q_u64(u + i + 4),  v3 = vld1q_u64(u + i + 6);
+            uint64x2_t v4 = vld1q_u64(u + i + 8),  v5 = vld1q_u64(u + i + 10);
+            uint64x2_t v6 = vld1q_u64(u + i + 12), v7 = vld1q_u64(u + i + 14);
+            acc0 = vorrq_u64(acc0, vorrq_u64(vorrq_u64(vsubq_u64(v0, vlo), vsubq_u64(v1, vlo)),
+                                             vorrq_u64(vsubq_u64(v2, vlo), vsubq_u64(v3, vlo))));
+            acc1 = vorrq_u64(acc1, vorrq_u64(vorrq_u64(vsubq_u64(v4, vlo), vsubq_u64(v5, vlo)),
+                                             vorrq_u64(vsubq_u64(v6, vlo), vsubq_u64(v7, vlo))));
+            uint32x4_t w0 = vmovn_high_u64(vmovn_u64(v0), v1), w1 = vmovn_high_u64(vmovn_u64(v2), v3);
+            uint32x4_t w2 = vmovn_high_u64(vmovn_u64(v4), v5), w3 = vmovn_high_u64(vmovn_u64(v6), v7);
+            uint16x8_t h0 = vmovn_high_u32(vmovn_u32(w0), w1), h1 = vmovn_high_u32(vmovn_u32(w2), w3);
+            vst1q_u8(d8 + i, vmovn_high_u16(vmovn_u16(h0), h1));
+        }
+        for (; i < n; i++) { uint64_t v = u[i]; sacc |= v - ulo; d8[i] = (uint8_t)v; }
+    }
+    if (bits) {
+        uint64x2_t a = vorrq_u64(acc0, acc1);
+        sacc |= vgetq_lane_u64(a, 0) | vgetq_lane_u64(a, 1);
+        if (sacc >> bits) return -1;
+    }
+    return 0;
+}
+#endif
+
+/* Direct decimal/raw float32 emit: exact (float)((double)t / 10^scale) (or f64_to_f32_bits for scale=255). */
+static void emit_f32_strip(const int64_t *restrict src, int64_t n, uint8_t scale,
+                           uint32_t *restrict dst, int use_nt, int do_fence) {
+    if (n <= 0) return;
+    if (scale == 255) {
+        for (int64_t i = 0; i < n; i++) {
+            double d;
+            memcpy(&d, &src[i], 8);
+            dst[i] = simd_f64_to_f32_bits(d);
+        }
+        return;
+    }
+#if defined(AURA_X86)
+    int v = isa();
+    if (v == ISA_AVX512) { emit_f32_avx512(src, n, scale, dst, use_nt, do_fence); return; }
+    if (v == ISA_AVX2) { emit_f32_fma(src, n, scale, dst, use_nt, do_fence); return; }
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) { emit_f32_neon(src, n, scale, dst); return; }
+#endif
+    (void)use_nt; (void)do_fence;
+    if (scale == 0) {
+        for (int64_t i = 0; i < n; i++) { float f = (float)(double)src[i]; memcpy(dst + i, &f, 4); }
+    } else {
+        double p10 = P10D[scale <= 22 ? scale : 0];
+        for (int64_t i = 0; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
+    }
+}
+
+/* Fused narrow-int range validation (every row, SPEC 10) + 1/2/4-byte pack. Returns 0 on ok, -1 on range error. */
+static int emit_narrow_int_strip(const int64_t *restrict src, int64_t n, void *restrict dst,
+                                 int width, int64_t lo, int bits, int use_nt, int do_fence) {
+    if (n <= 0) return 0;
+#if defined(AURA_X86)
+    int v = isa();
+    if (v == ISA_AVX512) return emit_narrow_int_avx512(src, n, dst, width, lo, bits, use_nt, do_fence);
+    if (v == ISA_AVX2) return emit_narrow_int_avx2(src, n, dst, width, lo, bits, use_nt, do_fence);
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) return emit_narrow_int_neon(src, n, dst, width, lo, bits);
+#endif
+    (void)use_nt; (void)do_fence;
+    uint64_t acc = 0, ulo = (uint64_t)lo;
+    if (width == 1) {
+        uint8_t *d = (uint8_t *)dst;
+        for (int64_t i = 0; i < n; i++) { uint64_t x = (uint64_t)src[i]; acc |= x - ulo; d[i] = (uint8_t)x; }
+    } else if (width == 2) {
+        uint16_t *d = (uint16_t *)dst;
+        for (int64_t i = 0; i < n; i++) { uint64_t x = (uint64_t)src[i]; acc |= x - ulo; d[i] = (uint16_t)x; }
+    } else {
+        uint32_t *d = (uint32_t *)dst;
+        for (int64_t i = 0; i < n; i++) { uint64_t x = (uint64_t)src[i]; acc |= x - ulo; d[i] = (uint32_t)x; }
+    }
+    return (bits && (acc >> bits)) ? -1 : 0;
 }
