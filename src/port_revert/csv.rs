@@ -1,27 +1,62 @@
 //! Tier 1 CSV / TSV port + byte-exact SHA-256 revert.
 
 use std::collections::HashMap;
+use std::io::Write;
 
 use crate::batch::{Batch, Column};
 use crate::error::{Error, Result};
 use crate::read::File;
 
 use super::{
-    format_float_fixed, format_float_trimmed, infer_float_fmt, read_bytes, read_u8, read_uv,
-    write_aura_with_revert, write_bytes, write_uv, PortOptions, RevertEnvelope, SourceKind,
-    Unwrapped,
+    infer_float_fmt, read_bytes, read_u8, read_uv, write_aura_with_revert, write_bytes,
+    write_float_fixed, write_float_trimmed, write_i64, write_uv, PortOptions, RevertEnvelope,
+    SourceKind, Unwrapped,
 };
 
 struct ParsedRow<'a> {
     raw_line: &'a [u8], // includes line terminator
     term: &'a [u8],     // b"\n", b"\r\n", or b""
-    cells: Vec<ParsedCell<'a>>,
+    cell_start: usize,
+    cell_len: usize,
 }
 
-struct ParsedCell<'a> {
-    raw: &'a [u8],
-    unescaped: String,
-    quoted: bool,
+const CELL_QUOTED_BIT: u32 = 1 << 31;
+const CELL_KIND_MASK: u32 = !CELL_QUOTED_BIT;
+const CELL_UNQUOTED_UTF8: u32 = 0;
+const CELL_QUOTED_UTF8: u32 = 1;
+const CELL_QUOTED_EOF_UTF8: u32 = 2;
+const CELL_OWNED_BASE: u32 = 3;
+
+/// Compact 16-byte cell descriptor borrowing directly from `body` in the common case,
+/// referencing `owned_unesc` only for cells with escaped quotes or non-UTF-8 bytes.
+#[derive(Clone, Copy)]
+struct ParsedCell {
+    start: usize,
+    len: u32,
+    tag: u32,
+}
+
+impl ParsedCell {
+    #[inline]
+    fn quoted(self) -> bool {
+        (self.tag & CELL_QUOTED_BIT) != 0
+    }
+
+    #[inline]
+    fn raw(self, body: &[u8]) -> &[u8] {
+        &body[self.start..self.start + self.len as usize]
+    }
+
+    #[inline]
+    fn unescaped<'a>(self, body: &'a [u8], owned: &'a [String]) -> &'a str {
+        let end = self.start + self.len as usize;
+        match self.tag & CELL_KIND_MASK {
+            CELL_UNQUOTED_UTF8 => std::str::from_utf8(&body[self.start..end]).unwrap_or(""),
+            CELL_QUOTED_UTF8 => std::str::from_utf8(&body[self.start + 1..end - 1]).unwrap_or(""),
+            CELL_QUOTED_EOF_UTF8 => std::str::from_utf8(&body[self.start + 1..end]).unwrap_or(""),
+            k => owned[(k - CELL_OWNED_BASE) as usize].as_str(),
+        }
+    }
 }
 
 fn detect_delimiter(body: &[u8]) -> u8 {
@@ -65,51 +100,140 @@ fn detect_delimiter(body: &[u8]) -> u8 {
     best
 }
 
-fn parse_csv_rows(body: &[u8], delim: u8, quote: u8) -> Vec<ParsedRow<'_>> {
-    let mut rows = Vec::new();
+fn push_owned_cell(owned_unesc: &mut Vec<String>, s: String, quoted: bool) -> Result<u32> {
+    let idx = owned_unesc.len();
+    let max_owned = (CELL_KIND_MASK - CELL_OWNED_BASE) as usize;
+    if idx > max_owned {
+        return Err(Error::custom(
+            "CSV contains too many escaped or non-UTF-8 cells",
+        ));
+    }
+    owned_unesc.push(s);
+    let base = CELL_OWNED_BASE + idx as u32;
+    Ok(if quoted { CELL_QUOTED_BIT | base } else { base })
+}
+
+fn parse_csv_rows(
+    body: &[u8],
+    delim: u8,
+    quote: u8,
+) -> Result<(Vec<ParsedRow<'_>>, Vec<ParsedCell>, Vec<String>)> {
     let n = body.len();
+    let first_nl = body.iter().position(|&b| b == b'\n').unwrap_or(n);
+    let (est_rows, est_cells) = if first_nl > 0 {
+        let est_cols = body[..first_nl]
+            .iter()
+            .filter(|&&b| b == delim)
+            .count()
+            .saturating_add(1);
+        let er = (n / (first_nl + 1)).saturating_add(16).min(n / 2 + 16);
+        let ec = er.saturating_mul(est_cols).min(n + 16);
+        (er, ec)
+    } else {
+        (0, 0)
+    };
+    let mut rows = Vec::with_capacity(est_rows);
+    let mut all_cells = Vec::with_capacity(est_cells);
+    let mut owned_unesc: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < n {
         let line_start = i;
-        let mut cells = Vec::new();
+        let row_cell_start = all_cells.len();
         loop {
             let cell_start = i;
-            let mut quoted = false;
-            let mut unesc = Vec::new();
             if quote != 0 && i < n && body[i] == quote {
-                quoted = true;
                 i += 1;
-                while i < n {
-                    if body[i] == quote {
-                        i += 1;
-                        if i < n && body[i] == quote {
-                            unesc.push(quote);
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        unesc.push(body[i]);
-                        i += 1;
-                    }
-                }
-                // Consume any trailing bytes before delimiter/newline (rare malformed quoting).
-                while i < n && body[i] != delim && body[i] != b'\n' && body[i] != b'\r' {
-                    unesc.push(body[i]);
+                let inner_start = i;
+                while i < n && body[i] != quote {
                     i += 1;
                 }
+                let tag = if i < n {
+                    let inner_end = i;
+                    i += 1;
+                    if i == n || body[i] == delim || body[i] == b'\n' || body[i] == b'\r' {
+                        let inner = &body[inner_start..inner_end];
+                        if std::str::from_utf8(inner).is_ok() {
+                            CELL_QUOTED_BIT | CELL_QUOTED_UTF8
+                        } else {
+                            push_owned_cell(
+                                &mut owned_unesc,
+                                String::from_utf8_lossy(inner).into_owned(),
+                                true,
+                            )?
+                        }
+                    } else {
+                        let mut unesc = Vec::with_capacity((inner_end - inner_start) + 16);
+                        unesc.extend_from_slice(&body[inner_start..inner_end]);
+                        if body[i] == quote {
+                            unesc.push(quote);
+                            i += 1;
+                            while i < n {
+                                if body[i] == quote {
+                                    i += 1;
+                                    if i < n && body[i] == quote {
+                                        unesc.push(quote);
+                                        i += 1;
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    unesc.push(body[i]);
+                                    i += 1;
+                                }
+                            }
+                        }
+                        // Consume any trailing bytes before delimiter/newline (rare malformed quoting).
+                        while i < n && body[i] != delim && body[i] != b'\n' && body[i] != b'\r' {
+                            unesc.push(body[i]);
+                            i += 1;
+                        }
+                        let s = match String::from_utf8(unesc) {
+                            Ok(s) => s,
+                            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                        };
+                        push_owned_cell(&mut owned_unesc, s, true)?
+                    }
+                } else {
+                    let inner = &body[inner_start..n];
+                    if std::str::from_utf8(inner).is_ok() {
+                        CELL_QUOTED_BIT | CELL_QUOTED_EOF_UTF8
+                    } else {
+                        push_owned_cell(
+                            &mut owned_unesc,
+                            String::from_utf8_lossy(inner).into_owned(),
+                            true,
+                        )?
+                    }
+                };
+                let len = u32::try_from(i - cell_start)
+                    .map_err(|_| Error::custom("CSV cell exceeds 4 GiB"))?;
+                all_cells.push(ParsedCell {
+                    start: cell_start,
+                    len,
+                    tag,
+                });
             } else {
                 while i < n && body[i] != delim && body[i] != b'\n' && body[i] != b'\r' {
                     i += 1;
                 }
-                unesc.extend_from_slice(&body[cell_start..i]);
+                let raw = &body[cell_start..i];
+                let tag = if std::str::from_utf8(raw).is_ok() {
+                    CELL_UNQUOTED_UTF8
+                } else {
+                    push_owned_cell(
+                        &mut owned_unesc,
+                        String::from_utf8_lossy(raw).into_owned(),
+                        false,
+                    )?
+                };
+                let len = u32::try_from(i - cell_start)
+                    .map_err(|_| Error::custom("CSV cell exceeds 4 GiB"))?;
+                all_cells.push(ParsedCell {
+                    start: cell_start,
+                    len,
+                    tag,
+                });
             }
-            let raw = &body[cell_start..i];
-            cells.push(ParsedCell {
-                raw,
-                unescaped: String::from_utf8_lossy(&unesc).into_owned(),
-                quoted,
-            });
             if i < n && body[i] == delim {
                 i += 1;
                 continue;
@@ -127,12 +251,13 @@ fn parse_csv_rows(body: &[u8], delim: u8, quote: u8) -> Vec<ParsedRow<'_>> {
             rows.push(ParsedRow {
                 raw_line: &body[line_start..i],
                 term,
-                cells,
+                cell_start: row_cell_start,
+                cell_len: all_cells.len() - row_cell_start,
             });
             break;
         }
     }
-    rows
+    Ok((rows, all_cells, owned_unesc))
 }
 
 fn is_numeric_or_bool(s: &str) -> bool {
@@ -146,25 +271,31 @@ fn is_numeric_or_bool(s: &str) -> bool {
         || t.eq_ignore_ascii_case("false")
 }
 
-fn looks_like_header(rows: &[ParsedRow<'_>]) -> bool {
+fn looks_like_header(
+    body: &[u8],
+    rows: &[ParsedRow<'_>],
+    all_cells: &[ParsedCell],
+    owned_unesc: &[String],
+) -> bool {
     if rows.len() < 2 {
         return false;
     }
-    let first = &rows[0].cells;
+    let first = &all_cells[rows[0].cell_start..rows[0].cell_start + rows[0].cell_len];
     if first.is_empty() {
         return false;
     }
     // Every header cell should be non-empty and not purely numeric; at least one cell in row 1 is numeric/bool
     // or all header cells are unique non-numeric identifiers.
-    let all_non_num = first
-        .iter()
-        .all(|c| !c.unescaped.is_empty() && !is_numeric_or_bool(&c.unescaped));
+    let all_non_num = first.iter().all(|&c| {
+        let s = c.unescaped(body, owned_unesc);
+        !s.is_empty() && !is_numeric_or_bool(s)
+    });
     if !all_non_num {
         return false;
     }
     let mut seen = std::collections::HashSet::new();
-    for c in first {
-        if !seen.insert(c.unescaped.as_str()) {
+    for &c in first {
+        if !seen.insert(c.unescaped(body, owned_unesc)) {
             return false;
         }
     }
@@ -196,18 +327,19 @@ struct CsvColRecipe {
     false_tok: Vec<u8>,
 }
 
-fn quote_csv_bytes(raw: &[u8], delim: u8, quote: u8, policy: u8) -> Vec<u8> {
+fn write_quoted_csv(raw: &[u8], delim: u8, quote: u8, policy: u8, out: &mut Vec<u8>) {
     if quote == 0 || policy == 0 {
-        return raw.to_vec();
+        out.extend_from_slice(raw);
+        return;
     }
     let needs = policy == 2
         || raw
             .iter()
             .any(|&b| b == delim || b == quote || b == b'\n' || b == b'\r');
     if !needs {
-        return raw.to_vec();
+        out.extend_from_slice(raw);
+        return;
     }
-    let mut out = Vec::with_capacity(raw.len() + 4);
     out.push(quote);
     for &b in raw {
         if b == quote {
@@ -216,52 +348,104 @@ fn quote_csv_bytes(raw: &[u8], delim: u8, quote: u8, policy: u8) -> Vec<u8> {
         out.push(b);
     }
     out.push(quote);
-    out
 }
 
-fn format_csv_cell(
+#[allow(clippy::too_many_arguments)]
+fn format_csv_cell_into(
     col: &Column,
     nulls: Option<&[u8]>,
     row: usize,
     rec: &CsvColRecipe,
     delim: u8,
     quote: u8,
-) -> Vec<u8> {
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
     if let Some(nm) = nulls {
         if nm[row] != 0 {
-            return rec.null_tok.clone();
+            out.extend_from_slice(&rec.null_tok);
+            return;
         }
     }
-    let unquoted: Vec<u8> = match col {
-        Column::Int64(v) => v[row].to_string().into_bytes(),
+    let direct = quote == 0 || rec.quote_policy == 0;
+    match col {
+        Column::Int64(v) => {
+            if direct {
+                write_i64(out, v[row]);
+            } else {
+                scratch.clear();
+                write_i64(scratch, v[row]);
+                write_quoted_csv(scratch, delim, quote, rec.quote_policy, out);
+            }
+        }
         Column::Fixed64 { values, scale } => {
             let f = values[row] as f64 / 10f64.powi(*scale as i32);
+            let dst = if direct {
+                &mut *out
+            } else {
+                scratch.clear();
+                &mut *scratch
+            };
             match rec.fmt_kind {
-                2 => format_float_fixed(f, rec.fmt_arg0).into_bytes(),
-                3 => format_float_trimmed(f, rec.fmt_arg0, rec.fmt_arg1 != 0).into_bytes(),
-                _ => f.to_string().into_bytes(),
+                2 => write_float_fixed(dst, f, rec.fmt_arg0),
+                3 => write_float_trimmed(dst, f, rec.fmt_arg0, rec.fmt_arg1 != 0),
+                _ => {
+                    let _ = write!(dst, "{f}");
+                }
+            }
+            if !direct {
+                write_quoted_csv(scratch, delim, quote, rec.quote_policy, out);
             }
         }
         Column::Float64 { values, .. } => {
             let f = values[row];
+            let dst = if direct {
+                &mut *out
+            } else {
+                scratch.clear();
+                &mut *scratch
+            };
             match rec.fmt_kind {
-                2 => format_float_fixed(f, rec.fmt_arg0).into_bytes(),
-                3 => format_float_trimmed(f, rec.fmt_arg0, rec.fmt_arg1 != 0).into_bytes(),
-                _ => f.to_string().into_bytes(),
+                2 => write_float_fixed(dst, f, rec.fmt_arg0),
+                3 => write_float_trimmed(dst, f, rec.fmt_arg0, rec.fmt_arg1 != 0),
+                _ => {
+                    let _ = write!(dst, "{f}");
+                }
+            }
+            if !direct {
+                write_quoted_csv(scratch, delim, quote, rec.quote_policy, out);
             }
         }
         Column::Bool(v) => {
-            if v[row] {
-                rec.true_tok.clone()
+            let raw = if v[row] {
+                rec.true_tok.as_slice()
             } else {
-                rec.false_tok.clone()
-            }
+                rec.false_tok.as_slice()
+            };
+            write_quoted_csv(raw, delim, quote, rec.quote_policy, out);
         }
-        Column::Str { ids, dict } => dict[ids[row] as usize].as_bytes().to_vec(),
-        Column::Binary { ids, dict } => dict[ids[row] as usize].clone(),
-        _ => Vec::new(),
-    };
-    quote_csv_bytes(&unquoted, delim, quote, rec.quote_policy)
+        Column::Str { ids, dict } => {
+            write_quoted_csv(
+                dict[ids[row] as usize].as_bytes(),
+                delim,
+                quote,
+                rec.quote_policy,
+                out,
+            );
+        }
+        Column::Binary { ids, dict } => {
+            write_quoted_csv(
+                &dict[ids[row] as usize],
+                delim,
+                quote,
+                rec.quote_policy,
+                out,
+            );
+        }
+        _ => {
+            write_quoted_csv(&[], delim, quote, rec.quote_policy, out);
+        }
+    }
 }
 
 pub(crate) fn port_csv(
@@ -274,12 +458,12 @@ pub(crate) fn port_csv(
     let body = if has_bom { &payload[3..] } else { payload };
     let delim = detect_delimiter(body);
     let quote = b'"';
-    let rows = parse_csv_rows(body, delim, quote);
+    let (rows, all_cells, owned_unesc) = parse_csv_rows(body, delim, quote)?;
     if rows.is_empty() {
         return Err(Error::custom("cannot port an empty CSV/TSV file"));
     }
 
-    let has_header = looks_like_header(&rows);
+    let has_header = looks_like_header(body, &rows, &all_cells, &owned_unesc);
     let (header_line, data_rows): (&[u8], &[ParsedRow<'_>]) = if has_header {
         let h = &rows[0];
         let h_no_term = &h.raw_line[..h.raw_line.len() - h.term.len()];
@@ -295,9 +479,9 @@ pub(crate) fn port_csv(
     }
 
     let ncols = if has_header {
-        rows[0].cells.len()
+        rows[0].cell_len
     } else {
-        data_rows[0].cells.len()
+        data_rows[0].cell_len
     };
     if ncols == 0 {
         return Err(Error::custom("CSV/TSV file has 0 columns"));
@@ -306,9 +490,10 @@ pub(crate) fn port_csv(
     // Build unique sanitized Aura column names (at most 63 bytes each).
     let mut col_names: Vec<String> = Vec::with_capacity(ncols);
     let mut used = std::collections::HashSet::new();
-    for (c, cell) in rows[0].cells.iter().enumerate().take(ncols) {
+    let row0_cells = &all_cells[rows[0].cell_start..rows[0].cell_start + rows[0].cell_len];
+    for (c, &cell) in row0_cells.iter().enumerate().take(ncols) {
         let raw_name = if has_header {
-            cell.unescaped.trim()
+            cell.unescaped(body, &owned_unesc).trim()
         } else {
             ""
         };
@@ -350,7 +535,7 @@ pub(crate) fn port_csv(
     let mut recipes: Vec<CsvColRecipe> = Vec::with_capacity(ncols);
 
     for c in 0..ncols {
-        // Infer type across well-formed rows.
+        // Infer type and extract values in a single pass across rows.
         let mut all_int = true;
         let mut all_float = true;
         let mut all_bool = true;
@@ -360,34 +545,132 @@ pub(crate) fn port_csv(
         let mut true_spellings: HashMap<&[u8], usize> = HashMap::new();
         let mut false_spellings: HashMap<&[u8], usize> = HashMap::new();
 
-        for r in data_rows {
-            if r.cells.len() != ncols {
+        let mut int_vals: Vec<i64> = Vec::new();
+        let mut float_vals: Vec<f64> = Vec::new();
+        let mut samples: Vec<(&[u8], f64)> = Vec::new();
+        let mut bool_vals: Vec<bool> = Vec::new();
+        let mut nulls: Vec<u8> = Vec::new();
+        let mut has_null = false;
+
+        for (ri, r) in data_rows.iter().enumerate() {
+            if r.cell_len != ncols {
+                if !has_null {
+                    nulls = vec![0u8; nrows];
+                    has_null = true;
+                }
+                nulls[ri] = 1;
+                if all_int && !int_vals.is_empty() {
+                    int_vals.push(0);
+                } else if !all_int && all_float && !float_vals.is_empty() {
+                    float_vals.push(0.0);
+                }
+                if all_bool && !bool_vals.is_empty() {
+                    bool_vals.push(false);
+                }
                 continue;
             }
-            let cell = &r.cells[c];
-            if cell.quoted {
+            let cell = all_cells[r.cell_start + c];
+            if cell.quoted() {
                 quoted_cnt += 1;
             }
-            let s = cell.unescaped.as_str();
+            let s = cell.unescaped(body, &owned_unesc);
             if is_null_token(s) {
-                *null_spellings.entry(cell.raw).or_insert(0) += 1;
+                *null_spellings.entry(cell.raw(body)).or_insert(0) += 1;
+                if !has_null {
+                    nulls = vec![0u8; nrows];
+                    has_null = true;
+                }
+                nulls[ri] = 1;
+                if all_int && !int_vals.is_empty() {
+                    int_vals.push(0);
+                } else if !all_int && all_float && !float_vals.is_empty() {
+                    float_vals.push(0.0);
+                }
+                if all_bool && !bool_vals.is_empty() {
+                    bool_vals.push(false);
+                }
                 continue;
             }
             non_null += 1;
-            if all_int && s.parse::<i64>().is_err() {
+            if all_int {
+                if let Ok(iv) = s.parse::<i64>() {
+                    if int_vals.is_empty() {
+                        int_vals = Vec::with_capacity(nrows);
+                        int_vals.resize(ri, 0);
+                    }
+                    int_vals.push(iv);
+                    all_bool = false;
+                    continue;
+                }
                 all_int = false;
-            }
-            if all_float {
+                int_vals = Vec::new();
+                if all_float {
+                    match s.parse::<f64>() {
+                        Ok(v) if v.is_finite() => {
+                            float_vals = Vec::with_capacity(nrows);
+                            for prev_r in &data_rows[..ri] {
+                                if prev_r.cell_len != ncols {
+                                    float_vals.push(0.0);
+                                } else {
+                                    let ps = all_cells[prev_r.cell_start + c]
+                                        .unescaped(body, &owned_unesc);
+                                    if is_null_token(ps) {
+                                        float_vals.push(0.0);
+                                    } else {
+                                        let pv = ps.parse::<f64>().unwrap_or(0.0);
+                                        float_vals.push(pv);
+                                        if samples.len() < 4096 {
+                                            samples.push((ps.as_bytes(), pv));
+                                        }
+                                    }
+                                }
+                            }
+                            float_vals.push(v);
+                            if samples.len() < 4096 {
+                                samples.push((s.as_bytes(), v));
+                            }
+                            all_bool = false;
+                            continue;
+                        }
+                        _ => {
+                            all_float = false;
+                        }
+                    }
+                }
+            } else if all_float {
                 match s.parse::<f64>() {
-                    Ok(v) if v.is_finite() => {}
-                    _ => all_float = false,
+                    Ok(v) if v.is_finite() => {
+                        float_vals.push(v);
+                        if samples.len() < 4096 {
+                            samples.push((s.as_bytes(), v));
+                        }
+                        continue;
+                    }
+                    _ => {
+                        all_float = false;
+                        float_vals = Vec::new();
+                        samples.clear();
+                    }
                 }
             }
             if all_bool {
                 match parse_bool_cell(s) {
-                    Some(true) => *true_spellings.entry(s.as_bytes()).or_insert(0) += 1,
-                    Some(false) => *false_spellings.entry(s.as_bytes()).or_insert(0) += 1,
-                    None => all_bool = false,
+                    Some(b) => {
+                        if b {
+                            *true_spellings.entry(s.as_bytes()).or_insert(0) += 1;
+                        } else {
+                            *false_spellings.entry(s.as_bytes()).or_insert(0) += 1;
+                        }
+                        if bool_vals.is_empty() {
+                            bool_vals = Vec::with_capacity(nrows);
+                            bool_vals.resize(ri, false);
+                        }
+                        bool_vals.push(b);
+                    }
+                    None => {
+                        all_bool = false;
+                        bool_vals = Vec::new();
+                    }
                 }
             }
         }
@@ -407,22 +690,9 @@ pub(crate) fn port_csv(
             .unwrap_or_default();
 
         if non_null > 0 && all_int {
-            let mut vals = Vec::with_capacity(nrows);
-            let mut nulls = Vec::with_capacity(nrows);
-            let mut has_null = false;
-            for r in data_rows {
-                if r.cells.len() != ncols || is_null_token(&r.cells[c].unescaped) {
-                    vals.push(0);
-                    nulls.push(1u8);
-                    has_null = true;
-                } else {
-                    vals.push(r.cells[c].unescaped.parse::<i64>().unwrap_or(0));
-                    nulls.push(0u8);
-                }
-            }
             columns.push((
                 col_names[c].clone(),
-                Column::Int64(vals),
+                Column::Int64(int_vals),
                 if has_null { Some(nulls) } else { None },
             ));
             recipes.push(CsvColRecipe {
@@ -435,28 +705,10 @@ pub(crate) fn port_csv(
                 false_tok: Vec::new(),
             });
         } else if non_null > 0 && all_float {
-            let mut vals = Vec::with_capacity(nrows);
-            let mut nulls = Vec::with_capacity(nrows);
-            let mut has_null = false;
-            let mut samples: Vec<(&[u8], f64)> = Vec::new();
-            for r in data_rows {
-                if r.cells.len() != ncols || is_null_token(&r.cells[c].unescaped) {
-                    vals.push(0.0);
-                    nulls.push(1u8);
-                    has_null = true;
-                } else {
-                    let v = r.cells[c].unescaped.parse::<f64>().unwrap_or(0.0);
-                    vals.push(v);
-                    nulls.push(0u8);
-                    if samples.len() < 4096 {
-                        samples.push((r.cells[c].unescaped.as_bytes(), v));
-                    }
-                }
-            }
             let (fk, a0, a1) = infer_float_fmt(&samples);
             columns.push((
                 col_names[c].clone(),
-                Column::raw_f64(vals),
+                Column::raw_f64(float_vals),
                 if has_null { Some(nulls) } else { None },
             ));
             recipes.push(CsvColRecipe {
@@ -469,19 +721,6 @@ pub(crate) fn port_csv(
                 false_tok: Vec::new(),
             });
         } else if non_null > 0 && all_bool {
-            let mut vals = Vec::with_capacity(nrows);
-            let mut nulls = Vec::with_capacity(nrows);
-            let mut has_null = false;
-            for r in data_rows {
-                if r.cells.len() != ncols || is_null_token(&r.cells[c].unescaped) {
-                    vals.push(false);
-                    nulls.push(1u8);
-                    has_null = true;
-                } else {
-                    vals.push(parse_bool_cell(&r.cells[c].unescaped).unwrap_or(false));
-                    nulls.push(0u8);
-                }
-            }
             let true_tok = true_spellings
                 .into_iter()
                 .max_by_key(|&(_, cnt)| cnt)
@@ -494,7 +733,7 @@ pub(crate) fn port_csv(
                 .unwrap_or_else(|| b"false".to_vec());
             columns.push((
                 col_names[c].clone(),
-                Column::Bool(vals),
+                Column::Bool(bool_vals),
                 if has_null { Some(nulls) } else { None },
             ));
             recipes.push(CsvColRecipe {
@@ -509,8 +748,8 @@ pub(crate) fn port_csv(
         } else {
             let mut strs = Vec::with_capacity(nrows);
             for r in data_rows {
-                if r.cells.len() == ncols {
-                    strs.push(r.cells[c].unescaped.as_str());
+                if r.cell_len == ncols {
+                    strs.push(all_cells[r.cell_start + c].unescaped(body, &owned_unesc));
                 } else {
                     strs.push("");
                 }
@@ -531,19 +770,8 @@ pub(crate) fn port_csv(
     // Collect sparse cell exceptions and row exceptions.
     let mut cell_exc: Vec<(usize, usize, &[u8])> = Vec::new();
     let mut row_exc: Vec<(usize, &[u8])> = Vec::new();
-    // Also check if header row had a non-standard terminator! If so, store header_line_exc as part of row_exc?
-    // Better: handle header line terminator mismatch cleanly: if has_header && rows[0].term != expected_term,
-    // record a special header flag or use row_exc — actually header line is rare to differ, let's check:
-    let header_term_matches = !has_header || rows[0].term == expected_term;
-    let mut actual_header_line = header_line.to_vec();
-    if !header_term_matches {
-        // Store full header with its own terminator and encode line_ending bit 1 if needed?
-        // Simpler: if header terminator differs from dominant line_ending, we still keep exact header
-        // by storing header_line verbatim and letting row_exc handle any mismatched data rows.
-        // Wait: if rows[0].term != expected_term, swap line_ending only if data_rows == 1; else flip!
-        actual_header_line = header_line.to_vec();
-    }
-    let _ = actual_header_line;
+    let mut scratch = Vec::with_capacity(64);
+    let mut formatted = Vec::with_capacity(64);
 
     for (ri, r) in data_rows.iter().enumerate() {
         let is_last = ri + 1 == nrows;
@@ -552,24 +780,33 @@ pub(crate) fn port_csv(
         } else {
             expected_term
         };
-        if r.cells.len() != ncols || r.term != want_term {
+        if r.cell_len != ncols || r.term != want_term {
             row_exc.push((ri, r.raw_line));
             continue;
         }
+        let row_cells = &all_cells[r.cell_start..r.cell_start + ncols];
         for c in 0..ncols {
-            let formatted = format_csv_cell(
+            formatted.clear();
+            format_csv_cell_into(
                 &columns[c].1,
                 columns[c].2.as_deref(),
                 ri,
                 &recipes[c],
                 delim,
                 quote,
+                &mut scratch,
+                &mut formatted,
             );
-            if formatted.as_slice() != r.cells[c].raw {
-                cell_exc.push((ri, c, r.cells[c].raw));
+            let raw = row_cells[c].raw(body);
+            if formatted.as_slice() != raw {
+                cell_exc.push((ri, c, raw));
             }
         }
     }
+    // Release parse buffers before assembling the Aura Batch and writing the output buffer.
+    drop(rows);
+    drop(all_cells);
+    drop(owned_unesc);
 
     // Encode CSV recipe.
     let mut recipe = vec![
@@ -729,6 +966,7 @@ pub(crate) fn revert_csv(file: &File, env: &RevertEnvelope) -> Result<Vec<u8>> {
 
     let mut ce_i = 0usize;
     let mut re_i = 0usize;
+    let mut scratch = Vec::with_capacity(64);
     for ri in 0..nrows {
         if re_i < row_exc.len() && row_exc[re_i].0 == ri {
             out.extend_from_slice(row_exc[re_i].1);
@@ -747,8 +985,16 @@ pub(crate) fn revert_csv(file: &File, env: &RevertEnvelope) -> Result<Vec<u8>> {
                 ce_i += 1;
             } else {
                 let bc = &batch.columns()[ci];
-                let formatted = format_csv_cell(bc.data(), bc.nulls(), ri, rec, delim, quote);
-                out.extend_from_slice(&formatted);
+                format_csv_cell_into(
+                    bc.data(),
+                    bc.nulls(),
+                    ri,
+                    rec,
+                    delim,
+                    quote,
+                    &mut scratch,
+                    &mut out,
+                );
             }
         }
         if ri + 1 < nrows || trailing_newline {

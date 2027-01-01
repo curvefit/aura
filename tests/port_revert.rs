@@ -1525,3 +1525,387 @@ fn a_text_file_is_held_against_its_source() {
     assert!(e.contains("source.revert"), "{e}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn tier1_csv_and_json_book_edge_cases_byte_exact() {
+    // CSV traps: clean quoted strings, escaped quotes, int->float promotion after row 0,
+    // leading null before bool column, all-null column, malformed short/long rows, non-UTF-8 bytes,
+    // CRLF without trailing newline, and unterminated quote at EOF.
+    let csv_traps: &[&[u8]] = &[
+        b"id,sym,num,flag,empty,note\r\n1,\"BTCUSDT\",10,,NULL,\"plain\"\r\n2,\"ETH\"\"USDT\",10.5,true,,\"has,comma\"\r\n3,SOLUSDT,11.25,false,,ok\r\n4,SHORT\r\n5,AVAXUSDT,12.00,true,,\"unterminated",
+        b"id,raw\n1,\xff\xfe\x80\n2,\"\xff\"\"x\"\n3,clean\n",
+    ];
+    for (idx, &src) in csv_traps.iter().enumerate() {
+        let (aura_b, rep) = port_bytes(src, Some("trap.csv"), &PortOptions::default()).unwrap();
+        assert!(rep.verified, "csv trap {idx}");
+        let (rebuilt, rrep) = revert_bytes(&aura_b, &RevertOptions::default()).unwrap();
+        assert_eq!(rebuilt, src, "csv trap {idx} byte mismatch");
+        assert_eq!(rrep.sha256, sha256_bytes(src));
+    }
+
+    // Book NDJSON trap: "asks" appears BEFORE "bids" in object order WITH mixed-precision level
+    // exceptions on both sides, empty messages, reordered-key message exception, and escaped text.
+    let book_ndjson = concat!(
+        "{\"ts\":1000,\"note\":\"a\\nb\\\"c\\u0007\",\"a\":[[\"101.500\",\"2.50\"],[\"102.00\",\"1.000\"]],\"b\":[[\"100.50\",\"3.00\"],[\"99.500\",\"4.25\"]]}\n",
+        "{\"ts\":1005,\"note\":\"empty\",\"a\":[],\"b\":[]}\n",
+        "{\"ts\":1010,\"note\":\"ok\",\"a\":[[\"101.50\",\"2.50\"]],\"b\":[[\"100.50\",\"3.0000\"]]}\n",
+        "{\"note\":\"reordered\",\"ts\":1015,\"b\":[[\"100.00\",\"1.00\"]],\"a\":[[\"101.00\",\"1.00\"]]}\n",
+    );
+    let (aura_bk, rep_bk) = port_bytes(
+        book_ndjson.as_bytes(),
+        Some("asks_first_book.ndjson"),
+        &PortOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_bk.source_kind, SourceKind::JsonBook);
+    assert!(rep_bk.verified);
+    assert!(
+        rep_bk.exceptions > 0,
+        "expected mixed-precision/empty/reordered exceptions"
+    );
+    let (rebuilt_bk, rrep_bk) = revert_bytes(&aura_bk, &RevertOptions::default()).unwrap();
+    assert_eq!(rebuilt_bk, book_ndjson.as_bytes());
+    assert_eq!(rrep_bk.sha256, sha256_bytes(book_ndjson.as_bytes()));
+}
+
+#[cfg(feature = "parquet")]
+#[test]
+fn arrow_ipc_non_canonical_trailing_bits_padding_wide_and_nullable() {
+    use arrow_array::{Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use std::sync::Arc;
+
+    // 1. Non-null stream with 13 rows (not multiple of 8 -> 3 unused trailing bits in Bool bitmap)
+    //    and injected non-zero trailing bits + non-zero buffer padding bytes.
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("flag", DataType::Boolean, false),
+        Field::new("sym", DataType::Utf8, false),
+    ]));
+    let n = 13usize;
+    let rb = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(
+                (0..n as i64).map(|i| 1000 + i).collect::<Vec<_>>(),
+            )),
+            Arc::new(BooleanArray::from(
+                (0..n).map(|i| (i & 1) == 0).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(vec!["BTC"; n])),
+        ],
+    )
+    .unwrap();
+    let mut clean_ipc = Vec::new();
+    {
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut clean_ipc, &schema).unwrap();
+        w.write(&rb).unwrap();
+        w.finish().unwrap();
+    }
+
+    // Clean non-null IPC should need zero patches on direct canonical fast path.
+    let (aura_clean, rep_clean) =
+        port_bytes(&clean_ipc, Some("clean.arrow"), &PortOptions::default()).unwrap();
+    assert_eq!(rep_clean.source_kind, SourceKind::ArrowIpc);
+    assert!(rep_clean.verified);
+    let (rev_clean, _) = revert_bytes(&aura_clean, &RevertOptions::default()).unwrap();
+    assert_eq!(rev_clean, clean_ipc);
+
+    // Mutate unused trailing bits in the Boolean bitmap & trailing padding byte in the RecordBatch
+    // body (without touching live values or FlatBuffer metadata) to force patch diffing.
+    let mut dirty_ipc = clean_ipc.clone();
+    // Locate the RecordBatch body: after schema message + RecordBatch continuation/meta header.
+    let read_u32 =
+        |b: &[u8], p: usize| u32::from_le_bytes(b[p..p + 4].try_into().unwrap()) as usize;
+    let mut pos = 0usize;
+    // Schema message
+    assert_eq!(read_u32(&dirty_ipc, pos), 0xffff_ffff);
+    let sm_len = read_u32(&dirty_ipc, pos + 4);
+    pos += 8 + sm_len;
+    // RecordBatch message
+    assert_eq!(read_u32(&dirty_ipc, pos), 0xffff_ffff);
+    let rb_meta_len = read_u32(&dirty_ipc, pos + 4);
+    let body_start = pos + 8 + rb_meta_len;
+    let body_end = dirty_ipc.len() - 8; // before 8-byte EOS marker
+    assert!(body_end > body_start + 13 * 8 + 8);
+    // In `dirty_ipc`, `ts` occupies 13*8=104 bytes padded to 112 -> bytes [104..112] are padding,
+    // `flag` occupies 2 bytes (13 bits -> upper 3 bits of byte 1 are unused) padded to 8 -> [114..120] padding.
+    dirty_ipc[body_start + 105] = 0xAB; // intra/inter-buffer padding byte
+    dirty_ipc[body_start + 113] |= 0xE0; // unused upper 3 bits of Bool bitmap
+    dirty_ipc[body_end - 1] = 0x5A; // tail padding byte of last buffer
+
+    let (aura_dirty, rep_dirty) =
+        port_bytes(&dirty_ipc, Some("dirty.arrow"), &PortOptions::default()).unwrap();
+    assert!(rep_dirty.verified);
+    assert!(
+        rep_dirty.exceptions >= 2,
+        "non-zero trailing bits & padding must produce sparse patches, got {}",
+        rep_dirty.exceptions
+    );
+    let (rev_dirty, _) = revert_bytes(&aura_dirty, &RevertOptions::default()).unwrap();
+    assert_eq!(rev_dirty, dirty_ipc);
+
+    // 2. Wide 104-column non-null stream + nullable stream round-trip exact.
+    let wide_fields: Vec<Field> = (0..104)
+        .map(|c| Field::new(format!("c{c}"), DataType::Float64, false))
+        .collect();
+    let wide_schema = Arc::new(ArrowSchema::new(wide_fields));
+    let wide_cols: Vec<Arc<dyn Array>> = (0..104)
+        .map(|c| {
+            Arc::new(Float64Array::from(
+                (0..64)
+                    .map(|r| (r * 100 + c) as f64 * 0.5)
+                    .collect::<Vec<_>>(),
+            )) as Arc<dyn Array>
+        })
+        .collect();
+    let wide_rb = RecordBatch::try_new(wide_schema.clone(), wide_cols).unwrap();
+    let mut wide_ipc = Vec::new();
+    {
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut wide_ipc, &wide_schema).unwrap();
+        w.write(&wide_rb).unwrap();
+        w.finish().unwrap();
+    }
+    let (aura_w, rep_w) =
+        port_bytes(&wide_ipc, Some("wide.arrow"), &PortOptions::default()).unwrap();
+    assert!(rep_w.verified);
+    assert_eq!(
+        revert_bytes(&aura_w, &RevertOptions::default()).unwrap().0,
+        wide_ipc
+    );
+
+    let null_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("ts", DataType::Int64, true),
+        Field::new("sym", DataType::Utf8, true),
+    ]));
+    let null_rb = RecordBatch::try_new(
+        null_schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![
+                Some(1),
+                None,
+                Some(3),
+                None,
+                Some(5),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("A"),
+                None,
+                Some("BB"),
+                Some("A"),
+                None,
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut null_ipc = Vec::new();
+    {
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut null_ipc, &null_schema).unwrap();
+        w.write(&null_rb).unwrap();
+        w.finish().unwrap();
+    }
+    let (aura_n, rep_n) =
+        port_bytes(&null_ipc, Some("null.arrow"), &PortOptions::default()).unwrap();
+    assert!(rep_n.verified);
+    assert_eq!(
+        revert_bytes(&aura_n, &RevertOptions::default()).unwrap().0,
+        null_ipc
+    );
+
+    // 3. Role 0 explicit all-valid bitmap on nullable field (13 rows -> 3 unused trailing bits),
+    //    Role 3 LargeUtf8 (64-bit offsets), rebased first != 0 offsets (32-bit & 64-bit),
+    //    and multi-batch Arrow IPC stream.
+    use arrow_array::LargeStringArray;
+    use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+
+    // 3a. Multi-batch stream with LargeUtf8 (role 3), Bool, Int64, and nullable field with explicit
+    //     all-valid NullBuffer (role 0).
+    let mb_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("ts", DataType::Int64, true),
+        Field::new("flag", DataType::Boolean, false),
+        Field::new("txt32", DataType::Utf8, false),
+        Field::new("txt64", DataType::LargeUtf8, true),
+    ]));
+    // Build an explicit all-valid NullBuffer with dirty upper bits in the last byte (13 rows -> byte 1 = 0xFF).
+    let all_valid_13 = NullBuffer::new(BooleanBuffer::new(
+        Buffer::from(vec![0xFFu8, 0xFFu8]),
+        0,
+        13,
+    ));
+    let mk_batch = |base: i64| {
+        RecordBatch::try_new(
+            mb_schema.clone(),
+            vec![
+                Arc::new(Int64Array::new(
+                    (0..13i64).map(|i| base + i).collect::<Vec<_>>().into(),
+                    Some(all_valid_13.clone()),
+                )),
+                Arc::new(BooleanArray::from(
+                    (0..13)
+                        .map(|i| ((base as usize + i) & 1) == 0)
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    (0..13)
+                        .map(|i| format!("s{}_{i}", base))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    (0..13)
+                        .map(|i| Some(format!("L{}_{i}", base)))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let mut mb_ipc = Vec::new();
+    {
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut mb_ipc, &mb_schema).unwrap();
+        w.write(&mk_batch(100)).unwrap();
+        w.write(&mk_batch(200)).unwrap();
+        w.write(&mk_batch(300)).unwrap();
+        w.finish().unwrap();
+    }
+    let (aura_mb, rep_mb) =
+        port_bytes(&mb_ipc, Some("multibatch.arrow"), &PortOptions::default()).unwrap();
+    assert!(rep_mb.verified);
+    assert_eq!(
+        revert_bytes(&aura_mb, &RevertOptions::default()).unwrap().0,
+        mb_ipc
+    );
+
+    // 3a-ii. Explicit non-empty `role 0` all-valid bitmap on a nullable field (13 rows -> 2 bytes):
+    //        write 1 null at row 0 so StreamWriter emits a non-empty role-0 validity bitmap buffer
+    //        [0xFE, 0x1F, 0..], then flip bit 0 -> 1 to produce a genuine non-empty all-valid
+    //        bitmap (both clean [0xFF, 0x1F] and dirty trailing bits [0xFF, 0xFF]).
+    let av_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "ts",
+        DataType::Int64,
+        true,
+    )]));
+    let av_rb = RecordBatch::try_new(
+        av_schema.clone(),
+        vec![Arc::new(Int64Array::from(
+            (0..13i64)
+                .map(|i| if i == 0 { None } else { Some(1000 + i) })
+                .collect::<Vec<_>>(),
+        ))],
+    )
+    .unwrap();
+    let mut av_ipc = Vec::new();
+    {
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut av_ipc, &av_schema).unwrap();
+        w.write(&av_rb).unwrap();
+        w.finish().unwrap();
+    }
+    let mut av_pos = 0usize;
+    assert_eq!(read_u32(&av_ipc, av_pos), 0xffff_ffff);
+    av_pos += 8 + read_u32(&av_ipc, av_pos + 4);
+    assert_eq!(read_u32(&av_ipc, av_pos), 0xffff_ffff);
+    let av_body = av_pos + 8 + read_u32(&av_ipc, av_pos + 4);
+    assert_eq!(
+        &av_ipc[av_body..av_body + 2],
+        &[0xFEu8, 0x1Fu8],
+        "expected non-empty role-0 bitmap"
+    );
+    // Clean non-empty all-valid bitmap [0xFF, 0x1F]: hits can_direct_canonical + is_canonical_direct_exact.
+    av_ipc[av_body] = 0xFF;
+    let (aura_av_clean, rep_av_clean) = port_bytes(
+        &av_ipc,
+        Some("allvalid_clean.arrow"),
+        &PortOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_av_clean.verified);
+    assert_eq!(rep_av_clean.exceptions, 0);
+    assert_eq!(
+        revert_bytes(&aura_av_clean, &RevertOptions::default())
+            .unwrap()
+            .0,
+        av_ipc
+    );
+    // Dirty trailing bits [0xFF, 0xFF] in non-empty all-valid role-0 bitmap: hits direct patch diff.
+    av_ipc[av_body + 1] = 0xFF;
+    let (aura_av_dirty, rep_av_dirty) = port_bytes(
+        &av_ipc,
+        Some("allvalid_dirty.arrow"),
+        &PortOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_av_dirty.verified);
+    assert!(rep_av_dirty.exceptions >= 1);
+    assert_eq!(
+        revert_bytes(&aura_av_dirty, &RevertOptions::default())
+            .unwrap()
+            .0,
+        av_ipc
+    );
+
+    // 3b. Valid rebased non-zero `offsets[0] > 0` for BOTH Utf8 (role 2) and LargeUtf8 (role 3):
+    //     write ["XXXXa", "b"] (offsets [0, 5, 6], data length = 6 in FlatBuffer), then change
+    //     only offsets[0] from 0 -> 4 so offsets=[4, 5, 6] slice "a","b" after 4 garbage bytes "XXXX".
+    let rb_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("s32", DataType::Utf8, false),
+        Field::new("s64", DataType::LargeUtf8, false),
+    ]));
+    let rb_rebased = RecordBatch::try_new(
+        rb_schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["XXXXa", "b"])),
+            Arc::new(LargeStringArray::from(vec!["YYYYx", "y"])),
+        ],
+    )
+    .unwrap();
+    let mut rebased_ipc = Vec::new();
+    {
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut rebased_ipc, &rb_schema).unwrap();
+        w.write(&rb_rebased).unwrap();
+        w.finish().unwrap();
+    }
+    let mut rpos = 0usize;
+    assert_eq!(read_u32(&rebased_ipc, rpos), 0xffff_ffff);
+    rpos += 8 + read_u32(&rebased_ipc, rpos + 4);
+    assert_eq!(read_u32(&rebased_ipc, rpos), 0xffff_ffff);
+    let rbody = rpos + 8 + read_u32(&rebased_ipc, rpos + 4);
+    let s32_pat = [0u8, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0];
+    let s64_pat = [
+        0u8, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let s32_off = rbody
+        + rebased_ipc[rbody..rebased_ipc.len() - 8]
+            .windows(s32_pat.len())
+            .position(|w| w == s32_pat)
+            .expect("locate s32 offsets");
+    let s64_off = s32_off
+        + 12
+        + rebased_ipc[s32_off + 12..rebased_ipc.len() - 8]
+            .windows(s64_pat.len())
+            .position(|w| w == s64_pat)
+            .expect("locate s64 offsets");
+    // Rebase offsets[0] from 0 -> 4 so live rows are ["a", "b"] and ["x", "y"] with prefix bytes "XXXX"/"YYYY".
+    rebased_ipc[s32_off..s32_off + 4].copy_from_slice(&4i32.to_le_bytes());
+    rebased_ipc[s64_off..s64_off + 8].copy_from_slice(&4i64.to_le_bytes());
+
+    let (aura_rb, rep_rb) =
+        port_bytes(&rebased_ipc, Some("rebased.arrow"), &PortOptions::default()).unwrap();
+    assert!(rep_rb.verified);
+    assert!(
+        rep_rb.exceptions >= 2,
+        "rebased offsets + prefix bytes must record patches"
+    );
+    let (rev_rb, _) = revert_bytes(&aura_rb, &RevertOptions::default()).unwrap();
+    assert_eq!(rev_rb, rebased_ipc);
+    // Also verify Aura decoded the actual rebased strings ("a","b") and ("x","y") cleanly!
+    let f_rb = File::from_bytes(aura_rb).unwrap();
+    let q_rb = f_rb.query().finish().unwrap();
+    assert_eq!(
+        (
+            q_rb.column("s32").unwrap().str_at(0).unwrap(),
+            q_rb.column("s32").unwrap().str_at(1).unwrap(),
+            q_rb.column("s64").unwrap().str_at(0).unwrap(),
+            q_rb.column("s64").unwrap().str_at(1).unwrap(),
+        ),
+        ("a", "b", "x", "y")
+    );
+}

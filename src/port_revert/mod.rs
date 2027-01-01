@@ -16,6 +16,7 @@ mod one_pass;
 #[cfg(feature = "parquet")]
 mod parquet_io;
 
+use std::borrow::Cow;
 use std::fs;
 #[cfg(feature = "compression")]
 use std::io::Read;
@@ -313,10 +314,35 @@ impl Drop for TempFile<'_> {
 }
 
 // ================================================================================================
-// Pure-Rust FIPS-180-4 SHA-256
+// FIPS-180-4 SHA-256 (hardware-accelerated via `sha2` when enabled, pure-Rust fallback otherwise)
 // ================================================================================================
 
+/// Incremental SHA-256 hasher delegating to `sha2` (already enabled by `parquet`) for ARMv8 SHA2 /
+/// x86 SHA-NI acceleration when available.
+#[cfg(feature = "parquet")]
+#[derive(Clone)]
+pub(crate) struct Sha256(sha2::Sha256);
+
+#[cfg(feature = "parquet")]
+impl Sha256 {
+    pub(crate) fn new() -> Self {
+        use sha2::Digest;
+        Self(sha2::Sha256::new())
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        use sha2::Digest;
+        self.0.update(data);
+    }
+
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        use sha2::Digest;
+        self.0.finalize().into()
+    }
+}
+
 /// Incremental SHA-256 hasher (zero external dependencies).
+#[cfg(not(feature = "parquet"))]
 #[derive(Clone)]
 pub(crate) struct Sha256 {
     h: [u32; 8],
@@ -325,6 +351,7 @@ pub(crate) struct Sha256 {
     total_len: u64,
 }
 
+#[cfg(not(feature = "parquet"))]
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -336,6 +363,7 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[cfg(not(feature = "parquet"))]
 impl Sha256 {
     pub(crate) fn new() -> Self {
         Self {
@@ -651,33 +679,58 @@ impl RevertEnvelope {
 // Shared numeric formatting helpers (bit-identical behavior in Rust and Python)
 // ================================================================================================
 
-/// Format `f64` with `decimals` fixed fractional digits (cross-language deterministic).
-pub(crate) fn format_float_fixed(v: f64, decimals: u8) -> String {
-    if !v.is_finite() {
-        return v.to_string();
+/// Append decimal ASCII representation of `v` directly into `out` with zero heap allocation.
+#[inline]
+pub(crate) fn write_i64(out: &mut Vec<u8>, v: i64) {
+    let mut buf = [0u8; 20];
+    let mut n = v.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
     }
-    format!("{v:.*}", decimals as usize)
+    if v < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    out.extend_from_slice(&buf[i..]);
 }
 
-/// Format `f64` with up to `max_dec` decimals, stripping trailing fractional zeros.
-pub(crate) fn format_float_trimmed(v: f64, max_dec: u8, keep_dot0: bool) -> String {
+/// Format `f64` with `decimals` fixed fractional digits directly into `out` (cross-language deterministic).
+pub(crate) fn write_float_fixed(out: &mut Vec<u8>, v: f64, decimals: u8) {
+    use std::io::Write;
     if !v.is_finite() {
-        return v.to_string();
+        let _ = write!(out, "{v}");
+        return;
     }
-    let mut s = format!("{v:.*}", max_dec as usize);
-    if max_dec > 0 && s.contains('.') {
-        while s.ends_with('0') {
-            s.pop();
+    let _ = write!(out, "{v:.*}", decimals as usize);
+}
+
+/// Format `f64` with up to `max_dec` decimals directly into `out`, stripping trailing fractional zeros.
+pub(crate) fn write_float_trimmed(out: &mut Vec<u8>, v: f64, max_dec: u8, keep_dot0: bool) {
+    use std::io::Write;
+    if !v.is_finite() {
+        let _ = write!(out, "{v}");
+        return;
+    }
+    let start = out.len();
+    let _ = write!(out, "{v:.*}", max_dec as usize);
+    if max_dec > 0 && out[start..].contains(&b'.') {
+        while out.len() > start && out.last() == Some(&b'0') {
+            out.pop();
         }
-        if s.ends_with('.') {
+        if out.len() > start && out.last() == Some(&b'.') {
             if keep_dot0 {
-                s.push('0');
+                out.push(b'0');
             } else {
-                s.pop();
+                out.pop();
             }
         }
     }
-    s
 }
 
 /// Infer the best float formatting rule `(fmt_kind, arg0, arg1)` for a slice of raw token strings
@@ -686,6 +739,7 @@ pub(crate) fn format_float_trimmed(v: f64, max_dec: u8, keep_dot0: bool) -> Stri
 /// - `3` = trimmed decimals (`arg0 = max_d`, `arg1 = keep_dot0`)
 /// - `4` = shortest (`f64::to_string`)
 pub(crate) fn infer_float_fmt(samples: &[(&[u8], f64)]) -> (u8, u8, u8) {
+    use std::io::Write;
     if samples.is_empty() {
         return (4, 0, 0);
     }
@@ -731,15 +785,19 @@ pub(crate) fn infer_float_fmt(samples: &[(&[u8], f64)]) -> (u8, u8, u8) {
     ];
     let mut best = (4u8, 0u8, 0u8);
     let mut best_hits = 0usize;
+    let mut buf = Vec::with_capacity(32);
     for cand in candidates {
         let mut hits = 0usize;
         for &(raw, val) in &samples[..check_n] {
-            let f = match cand.0 {
-                2 => format_float_fixed(val, cand.1),
-                3 => format_float_trimmed(val, cand.1, cand.2 != 0),
-                _ => val.to_string(),
-            };
-            if f.as_bytes() == raw {
+            buf.clear();
+            match cand.0 {
+                2 => write_float_fixed(&mut buf, val, cand.1),
+                3 => write_float_trimmed(&mut buf, val, cand.1, cand.2 != 0),
+                _ => {
+                    let _ = write!(&mut buf, "{val}");
+                }
+            }
+            if buf.as_slice() == raw {
                 hits += 1;
             }
         }
@@ -760,10 +818,13 @@ struct Unwrapped {
     outer_sha256: Option<[u8; 32]>,
     outer_bytes: Option<u64>,
     inner_name: Option<String>,
-    payload: Vec<u8>,
 }
 
-fn unwrap_outer(raw: &[u8], name_hint: Option<&str>, entry: Option<&str>) -> Result<Unwrapped> {
+fn unwrap_outer<'a>(
+    raw: &'a [u8],
+    name_hint: Option<&str>,
+    entry: Option<&str>,
+) -> Result<(Unwrapped, Cow<'a, [u8]>)> {
     let lower = name_hint.unwrap_or("").to_ascii_lowercase();
     let is_gz = raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b;
     let is_zst = raw.len() >= 4 && raw[..4] == [0x28, 0xb5, 0x2f, 0xfd];
@@ -778,13 +839,15 @@ fn unwrap_outer(raw: &[u8], name_hint: Option<&str>, entry: Option<&str>) -> Res
                 .or_else(|| base.strip_suffix(".GZ"))
                 .map(str::to_owned)
         });
-        return Ok(Unwrapped {
-            outer_kind: OuterKind::Gzip,
-            outer_sha256: Some(osha),
-            outer_bytes: Some(raw.len() as u64),
-            inner_name: inner,
-            payload,
-        });
+        return Ok((
+            Unwrapped {
+                outer_kind: OuterKind::Gzip,
+                outer_sha256: Some(osha),
+                outer_bytes: Some(raw.len() as u64),
+                inner_name: inner,
+            },
+            Cow::Owned(payload),
+        ));
     }
 
     if is_zst || lower.ends_with(".zst") || lower.ends_with(".zstd") {
@@ -797,34 +860,41 @@ fn unwrap_outer(raw: &[u8], name_hint: Option<&str>, entry: Option<&str>) -> Res
                 .or_else(|| base.strip_suffix(".ZST"))
                 .map(str::to_owned)
         });
-        return Ok(Unwrapped {
-            outer_kind: OuterKind::Zstd,
-            outer_sha256: Some(osha),
-            outer_bytes: Some(raw.len() as u64),
-            inner_name: inner,
-            payload,
-        });
+        return Ok((
+            Unwrapped {
+                outer_kind: OuterKind::Zstd,
+                outer_sha256: Some(osha),
+                outer_bytes: Some(raw.len() as u64),
+                inner_name: inner,
+            },
+            Cow::Owned(payload),
+        ));
     }
 
     if is_zip || lower.ends_with(".zip") {
         let osha = sha256_bytes(raw);
         let (inner, payload) = extract_zip_entry(raw, entry)?;
-        return Ok(Unwrapped {
-            outer_kind: OuterKind::Zip,
-            outer_sha256: Some(osha),
-            outer_bytes: Some(raw.len() as u64),
-            inner_name: Some(inner),
-            payload,
-        });
+        return Ok((
+            Unwrapped {
+                outer_kind: OuterKind::Zip,
+                outer_sha256: Some(osha),
+                outer_bytes: Some(raw.len() as u64),
+                inner_name: Some(inner),
+            },
+            Cow::Owned(payload),
+        ));
     }
 
-    Ok(Unwrapped {
-        outer_kind: OuterKind::None,
-        outer_sha256: None,
-        outer_bytes: None,
-        inner_name: name_hint.and_then(|n| Path::new(n).file_name()?.to_str().map(str::to_owned)),
-        payload: raw.to_vec(),
-    })
+    Ok((
+        Unwrapped {
+            outer_kind: OuterKind::None,
+            outer_sha256: None,
+            outer_bytes: None,
+            inner_name: name_hint
+                .and_then(|n| Path::new(n).file_name()?.to_str().map(str::to_owned)),
+        },
+        Cow::Borrowed(raw),
+    ))
 }
 
 #[cfg(feature = "compression")]
@@ -1158,41 +1228,38 @@ pub fn port_bytes(
     opts: &PortOptions,
 ) -> Result<(Vec<u8>, PortReport)> {
     let _limit = ThreadLimit::new(opts.threads);
-    let unwrapped = unwrap_outer(raw, name_hint, opts.entry.as_deref())?;
+    let (unwrapped, payload) = unwrap_outer(raw, name_hint, opts.entry.as_deref())?;
     let kind = opts
         .kind_hint
-        .unwrap_or_else(|| detect_source_kind(&unwrapped.payload, unwrapped.inner_name.as_deref()));
+        .unwrap_or_else(|| detect_source_kind(&payload, unwrapped.inner_name.as_deref()));
     if !opts.levels.is_empty() && kind != SourceKind::Columnar {
         return Err(Error::custom(format!(
             "level columns are made of the list columns of a Parquet file; the source is {}",
             kind.label()
         )));
     }
-    let payload_sha = sha256_bytes(&unwrapped.payload);
-    let payload_len = unwrapped.payload.len() as u64;
+    let payload_sha = sha256_bytes(&payload);
+    let payload_len = payload.len() as u64;
 
     let (aura_bytes, expected_sha, exceptions, canonical_only) = match kind {
         SourceKind::Csv => {
-            let (bytes, exc) = csv::port_csv(&unwrapped.payload, payload_sha, &unwrapped, opts)?;
+            let (bytes, exc) = csv::port_csv(&payload, payload_sha, &unwrapped, opts)?;
             (bytes, payload_sha, exc, false)
         }
         SourceKind::JsonFlat => {
-            let (bytes, exc) =
-                json::port_json_flat(&unwrapped.payload, payload_sha, &unwrapped, opts)?;
+            let (bytes, exc) = json::port_json_flat(&payload, payload_sha, &unwrapped, opts)?;
             (bytes, payload_sha, exc, false)
         }
         SourceKind::JsonBook => {
-            let (bytes, exc) =
-                json::port_json_book(&unwrapped.payload, payload_sha, &unwrapped, opts)?;
+            let (bytes, exc) = json::port_json_book(&payload, payload_sha, &unwrapped, opts)?;
             (bytes, payload_sha, exc, false)
         }
         SourceKind::Dbn => {
-            let (bytes, exc) = dbn::port_dbn(&unwrapped.payload, payload_sha, &unwrapped, opts)?;
+            let (bytes, exc) = dbn::port_dbn(&payload, payload_sha, &unwrapped, opts)?;
             (bytes, payload_sha, exc, false)
         }
         SourceKind::ArrowIpc => {
-            let (bytes, exc) =
-                arrow_ipc::port_arrow_ipc(&unwrapped.payload, payload_sha, &unwrapped, opts)?;
+            let (bytes, exc) = arrow_ipc::port_arrow_ipc(&payload, payload_sha, &unwrapped, opts)?;
             (bytes, payload_sha, exc, false)
         }
         SourceKind::Columnar => {
@@ -1200,7 +1267,7 @@ pub fn port_bytes(
             {
                 let threads = thread_count(opts.threads);
                 let (w, ported) = parquet_io::port_parquet(
-                    &bytes::Bytes::copy_from_slice(&unwrapped.payload),
+                    &bytes::Bytes::copy_from_slice(&payload),
                     unwrapped.inner_name.as_deref(),
                     &|| Writer::open_memory(&opts.write),
                     (&opts.levels, opts.write.is_book()),
@@ -1222,20 +1289,21 @@ pub fn port_bytes(
         }
     };
 
-    // Mandatory write-side verification: open the freshly built `.aura` bytes, reconstruct, and assert SHA-256!
+    // Mandatory write-side verification: open the freshly built `.aura` bytes without copying,
+    // reconstruct once, and reuse the verified SHA-256 computed by `revert_from_file`.
     if !canonical_only && !opts.no_verify {
         let revert = RevertOptions {
             threads: opts.threads,
             ..Default::default()
         };
         let (rebuilt, rev_rep) = revert_bytes(&aura_bytes, &revert)?;
-        let got_sha = sha256_bytes(&rebuilt);
-        if got_sha != expected_sha || rebuilt.len() != unwrapped.payload.len() {
+        let got_sha = rev_rep.sha256;
+        if got_sha != expected_sha || rebuilt.len() != payload.len() {
             return Err(Error::custom(format!(
                 "write-side revert verification failed for {}: expected sha256 {} ({} bytes), got {} ({} bytes)",
                 kind.label(),
                 hex_sha256(&expected_sha),
-                unwrapped.payload.len(),
+                payload.len(),
                 hex_sha256(&got_sha),
                 rebuilt.len(),
             )));
@@ -1363,15 +1431,15 @@ pub fn check_file(
             let raw = fs::read(path).map_err(|e| Error::io("cannot read", path, e))?;
             let entry = env.inner_name.as_deref();
             let entry = entry.filter(|_| env.outer_kind == OuterKind::Zip);
-            let of_source = unwrap_outer(&raw, path.to_str(), entry)?;
-            if of_source.payload != payload {
-                let same = of_source.payload.iter().zip(&payload);
+            let (of_source, src_payload) = unwrap_outer(&raw, path.to_str(), entry)?;
+            if src_payload.as_ref() != payload.as_slice() {
+                let same = src_payload.iter().zip(&payload);
                 let same = same.take_while(|(a, b)| a == b).count();
                 return Err(Error::custom(format!(
                     "the restored payload ({} bytes) is not that of the source ({} bytes): byte {same} differs \
                      (counted from 0)",
                     payload.len(),
-                    of_source.payload.len()
+                    src_payload.len()
                 )));
             }
             Some(of_source.outer_sha256 == env.outer_sha256)
@@ -1392,8 +1460,7 @@ fn is_parquet_target(target: &str) -> bool {
 
 /// Revert an in-memory `.aura` byte slice and verify its SHA-256.
 pub fn revert_bytes(aura_bytes: &[u8], opts: &RevertOptions) -> Result<(Vec<u8>, RevertReport)> {
-    let file = File::from_bytes(aura_bytes.to_vec())?;
-    revert_from_file(&file, opts)
+    File::with_bytes(aura_bytes, |file| revert_from_file(file, opts))
 }
 
 pub(crate) fn revert_from_file(
