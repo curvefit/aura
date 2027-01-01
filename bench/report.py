@@ -712,6 +712,26 @@ def readme_sections(files: dict, runs: dict) -> dict:
                         f"batched{inline_txt} on already-decoded 6–8 B/update replay arrays (pure apply, no strategy; vs "
                         f"{min(d for _, _, d in rep):.1f} to {max(d for _, _, d in rep):.1f} on 56 B/update raw DBN){e2e_txt}, "
                         f"on {len(rep)} update books.")
+        rp1 = [(files[k].get("replay", {}).get("1t", {}).get("best", {}), files[k]["rows"]) for k in books]
+        rp4 = [(files[k].get("replay", {}).get("4t", {}).get("best", {}), files[k]["rows"]) for k in books]
+        if all("aura" in b and "messages_per_s" in b["aura"] for b, _ in rp1):
+            a1m = [b["aura"]["messages_per_s"] / 1e6 for b, _ in rp1]
+            a1u = [rows / b["aura"]["median"]["wall_s"] / 1e6 for b, rows in rp1]
+            mt_txt = ""
+            if all("aura" in b and "messages_per_s" in b["aura"] for b, _ in rp4):
+                a4m = [b["aura"]["messages_per_s"] / 1e6 for b, _ in rp4]
+                a4u = [rows / b["aura"]["median"]["wall_s"] / 1e6 for b, rows in rp4]
+                mt_txt = f", **{min(a4m):.1f} to {max(a4m):.1f}M messages/s** ({min(a4u):.0f} to {max(a4u):.0f}M updates/s) on 4 threads"
+            vs_parts = []
+            for fk, fn in (("parquet_default", "Parquet snappy"), ("tparquet", "tparquet"),
+                           ("dbn_zst", "DBN zstd 3"), ("dbn", "raw DBN")):
+                if all(fk in b and "messages_per_s" in b[fk] for b, _ in rp1):
+                    sp = [b["aura"]["messages_per_s"] / b[fk]["messages_per_s"] for b, _ in rp1]
+                    vs_parts.append(f"{_x(min(sp))} to {_x(max(sp))} faster than {fn}")
+            head.append(f"- **End-to-end book replay at {min(a1m):.1f} to {max(a1m):.1f}M messages/s** "
+                        f"({min(a1u):.0f} to {max(a1u):.0f}M level updates/s) on 1 thread{mt_txt} — "
+                        + (", ".join(vs_parts) + " on 1 thread " if vs_parts else "")
+                        + "(compressed file → best bid & ask after every message).")
     out = []
     env = [e for e, _, _ in runs.values()]
     if env:
@@ -736,7 +756,12 @@ def readme_sections(files: dict, runs: dict) -> dict:
         rd = [(f, n) for f, n in [(BASE, "Parquet zstd 19"), ("tparquet", "tparquet"), ("vortex", "Vortex"), ("aura", "Aura")]
               if all(t_read(r, "timing_1t", "full", f) for r in fl.values())]
         if any(f == "aura" for f, _ in rd):
-            out += ["**Full read**, one thread, file bytes in RAM to Arrow: MB/s of Arrow data, higher is faster.", "",
+            tot_rows = sum(fl[k]["rows"] for k in fl)
+            rps = {f: tot_rows / sum(t_read(fl[k], "timing_1t", "full", f) for k in fl) / 1e6 for f, _ in rd}
+            rps_note = (f" Over all {len(fl)} files ({tot_rows / 1e6:.1f}M rows), that is **{rps['aura']:.1f}M rows/s** "
+                        f"vs {rps[BASE]:.1f}M rows/s for Parquet zstd 19 ({rps['aura'] / rps[BASE]:.2f}x faster wall time while reading "
+                        f"{tot[BASE] / tot['aura']:.2f}x fewer compressed bytes).") if BASE in rps else ""
+            out += ["**Full read**, one thread, file bytes in RAM to Arrow: MB/s of uncompressed Arrow data, higher is faster." + rps_note, "",
                     "| Data | " + " | ".join(n for _, n in rd) + " |", "| :--- | " + " | ".join("---:" for _ in rd) + " |"]
             for g, ks in [(g, by[g]) for g in GROUPS if by[g]] + [("**All**", list(fl))]:
                 nb = sum(fl[k]["arrow_bytes"] for k in ks)
@@ -766,6 +791,26 @@ def readme_sections(files: dict, runs: dict) -> dict:
                        f"{num(a.get('replay_batched', {}).get('cycles'))} | {num(a.get('replay_one_by_one', {}).get('cycles'))} | "
                        f"{num(d.get('replay_batched', {}).get('cycles'))} | "
                        f"{num(d.get('replay_batched_optimised', {}).get('cycles'))} |")
+        if all("aura" in files[k].get("replay", {}).get("1t", {}).get("best", {}) for k in books):
+            out += ["", "**Order books, end-to-end throughput**: file in RAM to best bid and ask after every message "
+                    "(`aura.read(..., depth=1)` vs Parquet / tparquet / DBN + C replay), in **millions of messages/sec** "
+                    "(with Aura level updates/sec alongside).", "",
+                    "| Book | Threads | Aura (M msg/s) | Aura (M upd/s) | Parquet snappy | Parquet tuned | tparquet | DBN zstd 3 | Raw DBN |",
+                    "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            for k in books:
+                rp = files[k].get("replay", {})
+                rows = files[k]["rows"]
+                for th in ("1t", "4t"):
+                    d_ = rp.get(th, {}).get("best", {})
+                    if "aura" not in d_ or "messages_per_s" not in d_["aura"]:
+                        continue
+                    am = d_["aura"]["messages_per_s"] / 1e6
+                    au = rows / d_["aura"]["median"]["wall_s"] / 1e6
+                    cells = []
+                    for f in ("parquet_default", "parquet_tuned", "tparquet", "dbn_zst", "dbn"):
+                        m = d_.get(f)
+                        cells.append(f"{m['messages_per_s'] / 1e6:,.2f}" if m and "messages_per_s" in m else "-")
+                    out.append(f"| {lab[k]} | {th} | **{am:,.2f}** | **{au:,.1f}** | " + " | ".join(cells) + " |")
         out.append("")
     return {"HEADLINE": "\n".join(head), "TABLES": "\n".join(out).rstrip("\n")}
 

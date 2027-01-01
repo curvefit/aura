@@ -12,6 +12,7 @@
 - **Full reads 1.41x faster than Parquet zstd 19, 1.22x faster than tparquet** on one thread (1,052 vs 747 MB/s); **7.05x faster than Parquet zstd 19** on 1% time-window reads (11,158 vs 1,583 MB/s).
 - **Order-book decode 3.34x to 6.85x faster than DBN zstd 3** (34.2 to 54.7 vs 182.5 to 244.3 cycles/update) at 3.27x to 3.91x smaller file size (like-for-like compressed).
 - **Order-book replay in 4.4 to 4.5 cycles/update** batched (4.9 to 5.8 inline per-update) on already-decoded 6–8 B/update replay arrays (pure apply, no strategy; vs 23.1 to 37.0 on 56 B/update raw DBN); **38.9 to 48.9 cycles/update** one-pass end-to-end (compressed decode + replay, vs 184.4 to 242.3 for DBN zstd 3), on 3 update books.
+- **End-to-end book replay at 12.5 to 20.6M messages/s** (73 to 96M level updates/s) on 1 thread, **19.7 to 25.5M messages/s** (91 to 170M updates/s) on 4 threads — 4.11x to 13.9x faster than Parquet snappy, 6.54x to 8.58x faster than tparquet, 5.09x to 11.0x faster than DBN zstd 3, 1.48x to 4.41x faster than raw DBN on 1 thread (compressed file → best bid & ask after every message).
 <!-- HEADLINE:END -->
 - **Delete your candle tables — synthesize any OHLCV timeframe on the fly:** store raw trades once at ~3–4 B/trade (102 MB Binance CSV → **4.73 MB** `.aura`, **21.6× smaller**) and build `100ms`, `1s`, `3s`, `7m`, `1h`, or `1d` bars straight from compressed bytes at up to **250–290M trades/s** — **5–8 ms** for a full day, **<1 ms** for a zoomed chart viewport, **8.3 ms** even from cold NVMe ([docs/ohlcv.md](docs/ohlcv.md)).
 - **Cold storage wins even against raw uncompressed DBN:** 3.0x to 3.9x faster end-to-end read + decode + replay from NVMe (54–97 ms vs 194–298 ms), and 8.8x to 14.3x faster from HDD (127–197 ms vs 1,122–2,625 ms).
@@ -275,7 +276,7 @@ Measured with `bench/run.py` at commit `a04062d9` on AMD Ryzen 7 5800X 8-Core Pr
 | Other | 1 | 5.73 | 14.52 | 6.11 | 6.37 | 13.91 | 19.31 | 0.39 | 0.94 | 0.90 | 0.41 | 0.30 |
 | **All** | 21 | 135.87 | 346.75 | 193.77 | 204.92 | 415.85 | 437.97 | 0.39 | 0.70 | 0.66 | 0.33 | 0.31 |
 
-**Full read**, one thread, file bytes in RAM to Arrow: MB/s of Arrow data, higher is faster.
+**Full read**, one thread, file bytes in RAM to Arrow: MB/s of uncompressed Arrow data, higher is faster. Over all 21 files (35.8M rows), that is **13.5M rows/s** vs 9.6M rows/s for Parquet zstd 19 (1.41x faster wall time while reading 2.55x fewer compressed bytes).
 
 | Data | Parquet zstd 19 | tparquet | Vortex | Aura |
 | :--- | ---: | ---: | ---: | ---: |
@@ -301,6 +302,17 @@ Measured with `bench/run.py` at commit `a04062d9` on AMD Ryzen 7 5800X 8-Core Pr
 | t03_pub_l2 | 7.09 | 56.00 | 4.41 | 4.90 | 24.32 | 21.87 |
 | t12_lake_book_updates | 7.48 | 56.00 | 4.50 | 5.09 | 23.13 | 22.21 |
 | t19_bybit_book_updates | 8.49 | 56.00 | 4.49 | 5.78 | 37.01 | 30.58 |
+
+**Order books, end-to-end throughput**: file in RAM to best bid and ask after every message (`aura.read(..., depth=1)` vs Parquet / tparquet / DBN + C replay), in **millions of messages/sec** (with Aura level updates/sec alongside).
+
+| Book | Threads | Aura (M msg/s) | Aura (M upd/s) | Parquet snappy | Parquet tuned | tparquet | DBN zstd 3 | Raw DBN |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| t03_pub_l2 | 1t | **12.46** | **96.4** | 0.90 | 0.78 | 1.45 | 1.14 | 2.82 |
+| t03_pub_l2 | 4t | **21.98** | **170.1** | 3.95 | 4.13 | 1.35 | - | - |
+| t12_lake_book_updates | 1t | **15.47** | **91.8** | 3.77 | 3.91 | 2.36 | 2.28 | 8.56 |
+| t12_lake_book_updates | 4t | **19.67** | **116.7** | 6.79 | 8.08 | 2.50 | - | - |
+| t19_bybit_book_updates | 1t | **20.56** | **73.2** | 3.05 | 2.99 | 3.04 | 4.04 | 13.90 |
+| t19_bybit_book_updates | 4t | **25.45** | **90.7** | 1.72 | 3.53 | 2.93 | - | - |
 <!-- TABLES:END -->
 
 **Order books, end-to-end (compressed decode + replay, and cold storage):** wall milliseconds from real disk with page cache dropped (`bench/cold_read.py`, median of 5 cold runs), and one-pass compressed RAM cycles/update (`docs/performance.md` Section 8.1):
