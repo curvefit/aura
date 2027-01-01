@@ -252,6 +252,7 @@ static inline __attribute__((always_inline)) void cde_group_full(const CdeRun *R
     else cde_group(R, c, sym, vals, NULL, i, cnt, CG_HOT | CG_COPY);
 }
 
+#if defined(AURA_X86)
 /* The items of the group at i listed in m (two bits per item, as VPMOVMSKB of 16-bit lanes gives them), in item
    order, the other items of the group being register hits or copies, which take no escape bits: the running bit
    position and the cold-symbol count advance only here. When the group starts at grp_lim or before, every load
@@ -286,6 +287,7 @@ static inline __attribute__((always_inline)) void cde_patch(const CdeRun *R, Cde
     c->ci = ci;
     c->bpos = bp;
 }
+#endif
 #endif
 
 /* Portable reconstruction of items [i, n), a group of 16 at a time */
