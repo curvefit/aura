@@ -453,15 +453,6 @@ static inline HistEnt *hht_insert(HistHT *h, uint64_t k) {
     }
 }
 
-static inline HistEnt *hht_find(HistHT *h, uint64_t k) {
-    uint64_t i = hmix64(k ^ h->seed) & h->mask;
-    for (;;) {
-        HistEnt *e = &h->t[i];
-        if (e->cnt == 0 || e->key == k) return e;
-        i = (i + 1) & h->mask;
-    }
-}
-
 /* Per-thread EncodeScratch pool (thread-local, automatically freed on thread exit) */
 static void es_free(EncodeScratch *es) {
     if (!es) return;
